@@ -4,12 +4,16 @@ dist
 README.md
 MATRIX_README.md
 NOTICE_MATRIX.md
+AGENTS.md
 pyproject.toml
+tavern_sync.yaml
 schemas/**
 tavern_cli/**
+project_templates/**
 .trellis/**
 docs/**
 examples/**
+src/**
 entities/**
 branches/**
 originals/**

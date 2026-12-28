@@ -1,2 +1,6 @@
 name: optional_mod
+tool_ref: jiozhaoyue/tavern_helper_template@main
 naming_style: strict_underscore
+isolation:
+  scope_value: nsfw_only
+  nsfw_keys: []

@@ -1,0 +1,79 @@
+name: reusable_project_ci
+
+on:
+  workflow_call:
+    inputs:
+      project_path:
+        description: Relative path to the project directory inside the caller repo
+        required: false
+        type: string
+        default: .
+      branch:
+        description: Branch manifest name to build
+        required: false
+        type: string
+        default: main
+      tool_ref:
+        description: Git ref of jiozhaoyue/tavern_helper_template to install
+        required: false
+        type: string
+        default: main
+      run_docs_check:
+        description: Verify docs/entities_and_branches.md matches YAML SSOT
+        required: false
+        type: boolean
+        default: true
+      run_build:
+        description: Compile StageDog native bundle into runner temp dir
+        required: false
+        type: boolean
+        default: true
+      skip_if_no_branch:
+        description: Skip build step when branches/<branch>.yaml does not exist
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller project
+        uses: actions/checkout@v4
+        with:
+          path: project
+
+      - name: Checkout shared sd-fork base
+        uses: actions/checkout@v4
+        with:
+          repository: jiozhaoyue/tavern_helper_template
+          ref: ${{ inputs.tool_ref }}
+          path: sd-fork
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tavern-cli from sd-fork base
+        run: pip install -e ./sd-fork
+
+      - name: Run SSOT check
+        run: tavern-cli check "./project/${{ inputs.project_path }}"
+
+      - name: Check generated docs drift
+        if: inputs.run_docs_check
+        run: |
+          if [ -f "./project/${{ inputs.project_path }}/docs/entities_and_branches.md" ]; then
+            tavern-cli docs-gen "./project/${{ inputs.project_path }}" --check
+          fi
+
+      - name: Build StageDog bundle
+        if: inputs.run_build
+        run: |
+          BFILE="./project/${{ inputs.project_path }}/branches/${{ inputs.branch }}.yaml"
+          if [ -f "$BFILE" ]; then
+            tavern-cli build "./project/${{ inputs.project_path }}" --branch "${{ inputs.branch }}" --out "${{ runner.temp }}/stagedog_out"
+          elif [ "${{ inputs.skip_if_no_branch }}" != "true" ]; then
+            echo "Missing branch manifest: $BFILE" >&2
+            exit 1
+          fi

@@ -1,4 +1,5 @@
 name: minimal_demo
+tool_ref: jiozhaoyue/tavern_helper_template@main
 naming_style: strict_underscore
 domains:
 - characters
@@ -8,6 +9,11 @@ domains:
 - mechanics
 forbidden_names:
 - 示例旧名
+isolation:
+  scope_value: nsfw_only
+  nsfw_keys:
+  - 私下暗涌
+  - 亲密图谱
 placeholders:
   guide_name:
     default: 向导

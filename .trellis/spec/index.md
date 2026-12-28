@@ -8,6 +8,7 @@
 
 - [architecture.md](./architecture.md)：StageDog 零魔改叠加架构、五域实体矩阵、叠层合并语义。
 - [workspace_mode.md](./workspace_mode.md)：双模式控制器（单仓模板 + `workspace.yaml` 立体多项目依赖图与汇总打包）。
+- [blueprint_sync.md](./blueprint_sync.md)：项目群共享蓝图（槽位映射、阶段/分支齐平、非破坏同步与防漂移校验）。
 - [schema_and_naming.md](./schema_and_naming.md)：原子键名禁令、`strict_underscore` 命名规则、`base.yaml` 严格同构。
 - [isolation.md](./isolation.md)：同目录 `nsfw.yaml` 隔离、搜索忽略文件、构建与导出双断言。
 - [placeholders.md](./placeholders.md)：`{{user}}` 保留规则、可变角色名占位符、默认触发别名注入。

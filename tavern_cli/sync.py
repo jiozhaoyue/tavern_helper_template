@@ -239,8 +239,9 @@ def sync_all(
             ]).returncode
             if rc_mv != 0:
                 return rc_mv
-            # Also prune now-empty stale directories safely under managed prefixes (leave whitelist intact)
-            subprocess.run(["rclone", "rmdirs", "--leave-root", f"{ws.drive_remote}/Girls_Band_Universe/Bocchi_the_Rock"], check=False)
+            # Also prune now-empty stale directories safely under managed prefixes (leave roots intact)
+            for pref in stale_prefixes:
+                subprocess.run(["rclone", "rmdirs", "--leave-root", f"{ws.drive_remote}/{pref.strip('/')}"], check=False)
         print(f"[QUARANTINED] {len(stale)} stale Drive file(s) -> {ws.drive_remote}/_trash/{day}/")
 
     # 4. Final Drive verification & save common-ancestor baseline

@@ -55,6 +55,47 @@ jobs:
           assert "接待员" in entry["激活策略"]["关键字"]
           print("CI verification passed!")
           PY
+      - name: Check init-project thin-instance scaffold & zero hardcoding
+        run: |
+          tavern-cli init-project /tmp/thin_demo --name thin_demo --with-ci
+          test -f /tmp/thin_demo/project.yaml
+          test -f /tmp/thin_demo/.github/workflows/project_ci.yaml
+          test ! -e /tmp/thin_demo/tavern_cli
+          test ! -e /tmp/thin_demo/schemas
+          test ! -e /tmp/thin_demo/node_modules
+          python3 - <<'PY'
+          import subprocess, yaml
+          from pathlib import Path
+          bp_root = Path("/tmp/bp_demo")
+          (bp_root / "_shared").mkdir(parents=True, exist_ok=True)
+          (bp_root / "work_a").mkdir(parents=True, exist_ok=True)
+          (bp_root / "_shared/blueprint.yaml").write_text(yaml.safe_dump({
+              "tool_ref": "jiozhaoyue/tavern_helper_template@main",
+              "slots": {"characters": [{"slot": "lead", "layers": ["au_main"]}]},
+              "branches": {"main": {"description": "main", "stack": ["base", "layers/au_main"]}},
+          }, allow_unicode=True), encoding="utf-8")
+          (bp_root / "work_a/project.yaml").write_text(yaml.safe_dump({
+              "name": "work_a",
+              "tool_ref": "jiozhaoyue/tavern_helper_template@main",
+              "naming_style": "strict_underscore",
+              "blueprint": "../_shared/blueprint.yaml",
+              "slot_map": {"characters": {"lead": "demo_hero"}},
+              "slot_labels": {"characters.lead": "示例主角"},
+          }, allow_unicode=True), encoding="utf-8")
+          subprocess.run(["tavern-cli", "sync-blueprint", str(bp_root / "work_a")], check=True)
+          subprocess.run(["tavern-cli", "sync-blueprint", str(bp_root / "work_a"), "--check"], check=True)
+          subprocess.run(["tavern-cli", "check", str(bp_root / "work_a")], check=True)
+          print("Blueprint sync & check passed!")
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          banned = ("Bocchi_the_Rock", "Project-Tavern", "专项控制面挂载", "私下暗涌", "亲密图谱", "mnp-control-plane", "/tmp/project-tavern-drive-files.txt")
+          for pyf in Path("tavern_cli").rglob("*.py"):
+              txt = pyf.read_text(encoding="utf-8")
+              for b in banned:
+                  assert b not in txt, f"Hardcoded token '{b}' leaked into {pyf}"
+          print("Zero project hardcoding check passed!")
+          PY
       - name: Verify multi-project workspace mode (@id refs, rating filter, SFW->NSFW red-team)
         run: |
           TAVERN_WORKSPACE_ROOT=examples/multi_demo tavern-cli workspace list

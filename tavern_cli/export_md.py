@@ -1,4 +1,4 @@
-"""Human-readable Markdown exporter built directly on native StageDog bundles."""
+"""Human-readable Markdown exporter built directly on native StageDog bundles (zero project hardcoding)."""
 from __future__ import annotations
 
 import re
@@ -16,27 +16,6 @@ DOMAIN_TITLES: dict[str, str] = {
     "events": "五、主线与外传时间线",
 }
 _YAML_FENCE_RE = re.compile(r"^```yaml\s*\n(.*?)\n```\s*$", re.DOTALL)
-
-_COMPACT_SKIP_STEMS: set[str] = set()
-_COMPACT_SKIP_DOMAINS: set[str] = {"relations", "locations"}
-_COMPACT_PROTAGONIST_KEEP_KEYS: tuple[str, ...] = (
-    "角色标识",
-    "心理底核",
-    "日常相处",
-    "阶段演进",
-    "语言风格",
-    "反OOC红线",
-)
-_COMPACT_CHAR_KEEP_KEYS: tuple[str, ...] = (
-    "角色标识",
-    "心理底核",
-    "日常相处",
-    "语言风格",
-    "反OOC红线",
-)
-_COMPACT_EVENT_KEEP_KEYS: tuple[str, ...] = (
-    "事件内容",
-)
 
 
 def _is_empty(val: Any) -> bool:
@@ -134,83 +113,75 @@ def parse_stagedog_entry(entry_path: Path) -> tuple[dict[str, Any] | None, str]:
     return None, raw
 
 
-def _is_nsfw_only_entity(data: dict[str, Any]) -> bool:
+def _is_isolated_scope_entity(data: dict[str, Any], scope_value: str) -> bool:
+    if not scope_value:
+        return False
     for id_key in ("机制标识", "角色标识", "事件标识", "关系标识", "地点标识"):
         block = data.get(id_key)
-        if isinstance(block, dict) and block.get("作用域") == "nsfw_only":
+        if isinstance(block, dict) and block.get("作用域") == scope_value:
             return True
     return False
 
 
-def _prune_compact_dict(domain: str, stem: str, data: dict[str, Any]) -> dict[str, Any]:
-    if domain == "characters":
-        if stem == "protagonist":
-            return {k: data[k] for k in _COMPACT_PROTAGONIST_KEEP_KEYS if k in data}
-        out = {k: data[k] for k in _COMPACT_CHAR_KEEP_KEYS if k in data}
-        if isinstance(out.get("角色标识"), dict):
-            out["角色标识"] = {k: v for k, v in out["角色标识"].items() if k in ("定位", "外在锚点")}
-        if isinstance(out.get("日常相处"), dict):
-            out["日常相处"] = {k: v for k, v in out["日常相处"].items() if k in ("人前状态", "独处反差")}
-        if isinstance(out.get("心理底核"), dict):
-            out["心理底核"] = {k: v for k, v in out["心理底核"].items() if k in ("核心诉求", "隐性软肋")}
-        if isinstance(out.get("语言风格"), dict):
-            out["语言风格"] = {k: v for k, v in out["语言风格"].items() if k in ("说话节奏", "口癖")}
-        if isinstance(out.get("反OOC红线"), dict):
-            out["反OOC红线"] = {k: v for k, v in out["反OOC红线"].items() if k in ("禁区",)}
-        return out
+def _prune_compact_dict(domain: str, stem: str, data: dict[str, Any], compact_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Config-driven compact pruning from project.yaml export.compact."""
+    if not compact_cfg:
+        return data
+    dom_rules = compact_cfg.get("domains") or {}
+    rule = dom_rules.get(domain)
+    if not isinstance(rule, dict):
+        return data
 
-    if domain == "events":
-        out = {k: data[k] for k in _COMPACT_EVENT_KEEP_KEYS if k in data}
-        if isinstance(out.get("事件内容"), dict):
-            if stem == "timeline":
-                out["事件内容"] = {k: v for k, v in out["事件内容"].items() if k in ("现场细节", "事后状态变更")}
-            else:
-                out["事件内容"] = {k: v for k, v in out["事件内容"].items() if k in ("宏观摘要", "现场细节")}
-        return out
+    stem_overrides = rule.get("stem_overrides") or {}
+    if isinstance(stem_overrides.get(stem), dict):
+        sr = stem_overrides[stem]
+        keep_top = sr.get("keep_top_keys")
+        out = {k: data[k] for k in keep_top if k in data} if isinstance(keep_top, list) else dict(data)
+    else:
+        keep_top = rule.get("keep_top_keys")
+        out = {k: data[k] for k in keep_top if k in data} if isinstance(keep_top, list) else dict(data)
+        sub_keep = rule.get("keep_subkeys") or {}
+        if isinstance(sub_keep, dict):
+            for top_k, allowed_subs in sub_keep.items():
+                if isinstance(out.get(top_k), dict) and isinstance(allowed_subs, list):
+                    out[top_k] = {k: v for k, v in out[top_k].items() if k in allowed_subs}
 
-    if domain == "mechanics":
-        out = dict(data)
-        out.pop("机制标识", None)
-        if stem == "interaction" and isinstance(out.get("规则正文"), dict):
-            core = str(out["规则正文"].get("核心原则", ""))
-            marker = "【长线情感驱动与纯情边界】"
-            if marker in core:
-                core = core.split(marker, 1)[0].strip()
-            out["规则正文"] = {"核心原则": core}
-        elif stem == "addressing" and isinstance(out.get("规则正文"), dict):
-            core = str(out["规则正文"].get("核心原则", ""))
-            idx = core.find("## 四、高质量配角群")
-            if idx != -1:
-                core = core[idx:].strip()
-            out["规则正文"] = {"核心原则": core}
-        return out
+    for drop_k in rule.get("drop_top_keys") or []:
+        out.pop(drop_k, None)
 
-    return data
+    trims = (rule.get("trim_before_marker") or {}).get(stem) or {}
+    if isinstance(trims, dict):
+        for path_str, spec in trims.items():
+            parts = path_str.split(".")
+            cur: Any = out
+            for part in parts[:-1]:
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                else:
+                    cur = None
+                    break
+            leaf = parts[-1]
+            if isinstance(cur, dict) and isinstance(cur.get(leaf), str) and isinstance(spec, dict):
+                txt = cur[leaf]
+                if spec.get("before") and spec["before"] in txt:
+                    txt = txt.split(spec["before"], 1)[0].strip()
+                if spec.get("from"):
+                    idx = txt.find(spec["from"])
+                    if idx != -1:
+                        txt = txt[idx:].strip()
+                cur[leaf] = txt
+    return out
 
 
-def _entry_sort_key(domain: str, item: dict[str, Any], orig_idx: int) -> tuple[int, int]:
+def _entry_sort_key(domain: str, item: dict[str, Any], orig_idx: int, compact_cfg: dict[str, Any] | None = None) -> tuple[int, int]:
     file_rel = str(item.get("文件", ""))
+    priority_patterns = ((compact_cfg or {}).get("sort_priority") or {}).get(domain) or []
+    for p_idx, pat in enumerate(priority_patterns):
+        if str(pat) in file_rel:
+            return (p_idx, orig_idx)
     if domain == "characters":
-        if "/protagonist." in file_rel or file_rel.endswith("protagonist.md"):
-            return (0, orig_idx)
-        return (1, orig_idx)
-    if domain == "events":
-        if "timeline" in file_rel:
-            return (0, orig_idx)
-        if "main" in file_rel:
-            return (1, orig_idx)
-        if "side" in file_rel:
-            return (2, orig_idx)
-        return (3, orig_idx)
-    if domain == "mechanics":
-        if "world" in file_rel:
-            return (0, orig_idx)
-        if "shared" in file_rel:
-            return (1, orig_idx)
-        if "addressing" in file_rel:
-            return (2, orig_idx)
-        return (3, orig_idx)
-    return (1, orig_idx)
+        return (0 if ("/protagonist." in file_rel or file_rel.endswith("protagonist.md")) else 1, orig_idx)
+    return (len(priority_patterns), orig_idx)
 
 
 def export_stagedog_bundle_to_md(
@@ -219,11 +190,20 @@ def export_stagedog_bundle_to_md(
     title: str | None = None,
     domains: list[str] | None = None,
     profile: str = "full",
+    isolation_cfg: dict[str, Any] | None = None,
+    compact_cfg: dict[str, Any] | None = None,
 ) -> tuple[str, str | None, dict[str, int]]:
-    """Read native StageDog index.yaml + entries/ and return (sfw_md, isolated_nsfw_md, stats)."""
+    """Read native StageDog index.yaml + entries/ and return (sfw_md, isolated_md, stats)."""
     index_path = bundle_dir / "index.yaml"
     if not index_path.is_file():
         raise FileNotFoundError(f"StageDog index.yaml not found: {index_path}")
+
+    iso = isolation_cfg or {}
+    scope_value = str(iso.get("scope_value", "nsfw_only"))
+    isolated_keys = tuple(str(k) for k in (iso.get("nsfw_keys") or ()))
+    cmp_cfg = compact_cfg or {}
+    skip_domains = set(cmp_cfg.get("skip_domains") or ())
+    skip_stems = set(cmp_cfg.get("skip_stems") or ())
 
     index_doc = yaml.safe_load(index_path.read_text(encoding="utf-8")) or {}
     groups_raw = index_doc.get("条目", [])
@@ -240,16 +220,16 @@ def export_stagedog_bundle_to_md(
         if d not in ordered_domains:
             ordered_domains.append(d)
 
-    if profile == "compact-20k":
-        ordered_domains = [d for d in ordered_domains if d not in _COMPACT_SKIP_DOMAINS]
+    if profile == "compact-20k" and skip_domains:
+        ordered_domains = [d for d in ordered_domains if d not in skip_domains]
 
     if domains:
         allowed = set(domains)
         ordered_domains = [d for d in ordered_domains if d in allowed]
 
     out: list[str] = []
-    nsfw_mechanics_lines: list[str] = []
-    nsfw_char_lines: list[str] = []
+    iso_mech_lines: list[str] = []
+    iso_char_lines: list[str] = []
     if title:
         out.append(f"# {title}")
         out.append("")
@@ -261,7 +241,7 @@ def export_stagedog_bundle_to_md(
             continue
         indexed = sorted(
             enumerate(items),
-            key=lambda pair: _entry_sort_key(dom, pair[1], pair[0]),
+            key=lambda pair: _entry_sort_key(dom, pair[1], pair[0], cmp_cfg),
         )
         sec_title = DOMAIN_TITLES.get(dom, dom)
         section_lines: list[str] = []
@@ -273,32 +253,32 @@ def export_stagedog_bundle_to_md(
             abs_file = bundle_dir / rel_file
             if not abs_file.is_file():
                 continue
-            if profile == "compact-20k" and abs_file.stem in _COMPACT_SKIP_STEMS:
+            if profile == "compact-20k" and abs_file.stem in skip_stems:
                 continue
             entry_name = str(item.get("名称") or abs_file.stem)
             parsed, raw = parse_stagedog_entry(abs_file)
             if parsed is not None:
-                if _is_nsfw_only_entity(parsed):
-                    nsfw_mechanics_lines.append(f"## {entry_name}")
-                    nsfw_mechanics_lines.append("")
+                if _is_isolated_scope_entity(parsed, scope_value):
+                    iso_mech_lines.append(f"## {entry_name}")
+                    iso_mech_lines.append("")
                     trimmed = {k: v for k, v in parsed.items() if k != "机制标识"}
-                    nsfw_mechanics_lines.extend(_render_value(trimmed, level=3))
-                    nsfw_mechanics_lines.append("")
-                    stats["nsfw_isolated"] = stats.get("nsfw_isolated", 0) + 1
+                    iso_mech_lines.extend(_render_value(trimmed, level=3))
+                    iso_mech_lines.append("")
+                    stats["isolated_entities"] = stats.get("isolated_entities", 0) + 1
                     continue
-                for nsfw_key in ("专项控制面挂载", "私下暗涌", "亲密图谱"):
-                    if dom == "characters" and nsfw_key in parsed and parsed[nsfw_key]:
-                        mount_block = parsed.pop(nsfw_key)
-                        nsfw_char_lines.append(f"## 角色隔离段：{entry_name} · {nsfw_key}")
-                        nsfw_char_lines.append("")
-                        nsfw_char_lines.extend(_render_value({nsfw_key: mount_block}, level=3))
-                        nsfw_char_lines.append("")
-                        stats["nsfw_char_mounts"] = stats.get("nsfw_char_mounts", 0) + 1
+                for iso_key in isolated_keys:
+                    if dom == "characters" and iso_key in parsed and parsed[iso_key]:
+                        mount_block = parsed.pop(iso_key)
+                        iso_char_lines.append(f"## 角色隔离段：{entry_name} · {iso_key}")
+                        iso_char_lines.append("")
+                        iso_char_lines.extend(_render_value({iso_key: mount_block}, level=3))
+                        iso_char_lines.append("")
+                        stats["isolated_char_mounts"] = stats.get("isolated_char_mounts", 0) + 1
 
                 section_lines.append(f"### {entry_name}")
                 section_lines.append("")
                 if profile == "compact-20k":
-                    parsed = _prune_compact_dict(dom, abs_file.stem, parsed)
+                    parsed = _prune_compact_dict(dom, abs_file.stem, parsed, cmp_cfg)
                 section_lines.extend(_render_value(parsed, level=4))
             else:
                 section_lines.append(f"### {entry_name}")
@@ -315,12 +295,12 @@ def export_stagedog_bundle_to_md(
     sfw_text = "\n".join(out)
     sfw_text = re.sub(r"\n{3,}", "\n\n", sfw_text).strip() + "\n"
 
-    nsfw_combined = nsfw_mechanics_lines + nsfw_char_lines
-    nsfw_text = None
-    if nsfw_combined:
-        nsfw_text = re.sub(r"\n{3,}", "\n\n", "\n".join(nsfw_combined)).strip() + "\n"
+    iso_combined = iso_mech_lines + iso_char_lines
+    iso_text = None
+    if iso_combined:
+        iso_text = re.sub(r"\n{3,}", "\n\n", "\n".join(iso_combined)).strip() + "\n"
 
-    return sfw_text, nsfw_text, stats
+    return sfw_text, iso_text, stats
 
 
 def splice_worldbook_and_preset(
@@ -328,13 +308,14 @@ def splice_worldbook_and_preset(
     preset_md: str,
     *,
     nsfw_appendix_md: str | None = None,
+    appendix_heading: str = "# 【第二部分：独立非 SFW 扩展层（与 SFW 物理隔离）】",
 ) -> str:
-    """Concatenate SFW worldbook -> optional isolated NSFW section -> preset."""
+    """Concatenate SFW worldbook -> optional isolated appendix -> preset."""
     parts = [worldbook_md.strip()]
     if nsfw_appendix_md and nsfw_appendix_md.strip():
         parts.extend([
             "",
-            "# 【第二部分：独立 NSFW 专项控制面与角色挂载（与 SFW 物理隔离）】",
+            appendix_heading,
             "",
             nsfw_appendix_md.strip(),
         ])

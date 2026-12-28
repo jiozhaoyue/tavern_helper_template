@@ -1,0 +1,14 @@
+name: project_ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    uses: @@TOOL_REPO@@/.github/workflows/reusable_project_ci.yaml@@@TOOL_GIT_REF@@
+    with:
+      project_path: .
+      branch: @@BRANCH@@
+      tool_ref: @@TOOL_GIT_REF@@

@@ -11,7 +11,11 @@
 | `tavern-cli bundle <project> --branch <b> [--tavern-sync PATH] [--set k=v]` | 编译后调用 StageDog `tavern_sync.mjs bundle` 打包 `.json`/`.png` |
 | `tavern-cli export-md <project> --branch <b> [--profile full\|compact] [--preset FILE] [--out FILE]` | 导出人类可读 Markdown 并执行 SFW 零泄漏自检 |
 | `tavern-cli docs-gen <project> [--out FILE] [--check]` | 由 YAML 真源自动生成 `docs/entities_and_branches.md`（`--check` 防漂移） |
+| `tavern-cli init-project <dir> [--name N] [--universe U] [--shared-root P] [--rating sfw\|nsfw] [--tool-ref REF] [--with-ci]` | 从 `project_templates/` 生成薄实例骨架（零工具重复拷贝） |
+| `tavern-cli sync-blueprint [<project> \| --all] [--check]` | 按共享 `blueprint.yaml` 非破坏同步/校验项目群的槽位、阶段、分支与字段空壳 |
+| `tavern-cli workspace {list,status,graph,doctor}` | 管理 `workspace.yaml` 节点、依赖图与零重复薄实例巡检 |
 | `tavern-cli drive {whitelist,diff,push,pull}` | 白名单全速同步 Google Drive（`push` 前强制过 `check --all`） |
+| `tavern-cli sync {status,plan,all [--prune-stale]}` | 本地 ⇄ GitHub ⇄ Google Drive 三端确定性同步协调器 |
 
 ## 机械门禁清单
 
@@ -26,4 +30,4 @@
 9. 禁重复宏（如 `{{user}}{{user}}`）、未闭合宏、未声明宏；
 10. 禁列表缩进串行拼接与 SillyTavern 运行时参数混入 SSOT；
 11. `external_roots` 路径与 `stack` 每一层必命中 ≥1 个真实 YAML；
-12. SFW 分支与导出正文零 NSFW 键与零 `nsfw_only` 实体渗漏。
+12. SFW 分支与导出正文零 `isolation.scope_value` 实体与零 `isolation.nsfw_keys` / `isolation.leak_keywords` 渗漏（全部由 `project.yaml` 配置驱动，底座零作品词硬编码）。

@@ -50,10 +50,15 @@ function common_path(lhs: string, rhs: string) {
 
 function glob_script_files() {
   const results: string[] = [];
+  const src_pattern = process.env.SD_SRC_DIRS
+    ? `${process.env.SD_SRC_DIRS}/**/index.{ts,tsx,js,jsx}`
+    : `{示例,src}/**/index.{ts,tsx,js,jsx}`;
 
-  fs.globSync(`{示例,src}/**/index.{ts,tsx,js,jsx}`)
+  fs.globSync(src_pattern)
     .filter(
-      file => process.env.CI !== 'true' || !fs.readFileSync(path.join(import.meta.dirname, file)).includes('@no-ci'),
+      file =>
+        process.env.CI !== 'true' ||
+        !fs.readFileSync(path.isAbsolute(file) ? file : path.join(import.meta.dirname, file)).includes('@no-ci'),
     )
     .forEach(file => {
       const file_dirname = path.dirname(file);
@@ -113,6 +118,9 @@ const dump = () => {
 };
 const dump_debounced = _.debounce(dump, 500, { leading: true, trailing: false });
 function schema_dump(compiler: webpack.Compiler) {
+  if (process.env.SD_SKIP_SCHEMA_DUMP === 'true') {
+    return;
+  }
   if (!compiler.options.watch) {
     dump_debounced();
     return;
@@ -135,6 +143,9 @@ const bundle = () => {
 };
 const bundle_debounced = _.debounce(bundle, 500, { leading: true, trailing: false });
 function tavern_sync(compiler: webpack.Compiler) {
+  if (process.env.SD_SKIP_SYNC === 'true') {
+    return;
+  }
   if (!compiler.options.watch) {
     bundle_debounced();
     return;
@@ -183,10 +194,14 @@ function tavern_sync(compiler: webpack.Compiler) {
 }
 
 function parse_configuration(entry: Entry): (_env: any, argv: any) => webpack.Configuration {
+  const abs_script = path.isAbsolute(entry.script) ? entry.script : path.join(import.meta.dirname, entry.script);
+  const abs_html = entry.html ? (path.isAbsolute(entry.html) ? entry.html : path.join(import.meta.dirname, entry.html)) : undefined;
+  const out_root = process.env.SD_OUT_DIR ? path.resolve(process.env.SD_OUT_DIR) : path.join(import.meta.dirname, 'dist');
+  const src_base = process.env.SD_SRC_DIRS ? path.resolve(process.env.SD_SRC_DIRS) : import.meta.dirname;
   const should_obfuscate = fs
-    .readFileSync(path.join(import.meta.dirname, entry.script), 'utf-8')
+    .readFileSync(abs_script, 'utf-8')
     .includes('@obfuscate');
-  const script_filepath = path.parse(entry.script);
+  const script_filepath = path.parse(abs_script);
 
   return (_env, argv) => ({
     experiments: {
@@ -196,7 +211,7 @@ function parse_configuration(entry: Entry): (_env: any, argv: any) => webpack.Co
     watchOptions: {
       ignored: ['**/dist', '**/node_modules'],
     },
-    entry: path.join(import.meta.dirname, entry.script),
+    entry: abs_script,
     target: 'browserslist',
     output: {
       devtoolNamespace: 'tavern_helper_template',
@@ -212,9 +227,10 @@ function parse_configuration(entry: Entry): (_env: any, argv: any) => webpack.Co
       },
       filename: `${script_filepath.name}.js`,
       path: path.join(
-        import.meta.dirname,
-        'dist',
-        path.relative(import.meta.dirname, script_filepath.dir).replace(/^[^\\/]+[\\/]/, ''),
+        out_root,
+        process.env.SD_SRC_DIRS
+          ? path.relative(src_base, script_filepath.dir)
+          : path.relative(import.meta.dirname, script_filepath.dir).replace(/^[^\\/]+[\\/]/, ''),
       ),
       chunkFilename: `${script_filepath.name}.[contenthash].chunk.js`,
       asyncChunks: true,
@@ -422,8 +438,8 @@ function parse_configuration(entry: Entry): (_env: any, argv: any) => webpack.Co
       ? [new MiniCssExtractPlugin()]
       : [
           new HtmlWebpackPlugin({
-            template: path.join(import.meta.dirname, entry.html),
-            filename: path.parse(entry.html).base,
+            template: abs_html!,
+            filename: path.parse(abs_html!).base,
             scriptLoading: 'module',
             cache: false,
           }),

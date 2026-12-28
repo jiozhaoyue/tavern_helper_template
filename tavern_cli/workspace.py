@@ -1,4 +1,4 @@
-"""Dual-mode multi-project workspace registry & dependency graph verifier."""
+"""Dual-mode multi-project workspace registry, dependency graph, and zero-duplication verifier."""
 from __future__ import annotations
 
 import os
@@ -42,6 +42,7 @@ class WorkspaceConfig:
     drive_top_files: tuple[str, ...]
     drive_extra_dirs: tuple[str, ...]
     drive_skip_dirs: frozenset[str]
+    drive_whitelist_file: Path
     nodes: dict[str, WorkspaceNode]
 
     def resolve_target(self, target: str) -> Path:
@@ -110,8 +111,14 @@ def load_workspace(explicit_root: Path | None = None) -> WorkspaceConfig | None:
     drive_remote = os.environ.get("TAVERN_DRIVE_REMOTE") or str(drv.get("remote") or "")
     drive_top_files = tuple(str(x) for x in (drv.get("top_files") or ("AGENTS.md", "INDEX.md", "HANDOFF.md", "justfile", "workspace.yaml")))
     drive_extra_dirs = tuple(str(x) for x in (drv.get("extra_dirs") or ()))
-    default_skip = {".runtime", ".claude", ".agents", ".opencode", ".obsidian", ".history", ".github", "build", "dist", "__pycache__"}
+    default_skip = {".runtime", ".claude", ".agents", ".opencode", ".obsidian", ".history", "build", "dist", "node_modules", "__pycache__"}
     drive_skip_dirs = frozenset(str(x) for x in (drv.get("skip_dirs") or default_skip))
+    wl_raw = drv.get("whitelist_file")
+    if wl_raw:
+        wl_path = Path(str(wl_raw))
+        drive_whitelist_file = wl_path if wl_path.is_absolute() else (root / wl_path).resolve()
+    else:
+        drive_whitelist_file = derived_path / "_workspace" / "drive_whitelist.txt"
 
     nodes: dict[str, WorkspaceNode] = {}
     for item in raw.get("nodes") or []:
@@ -142,6 +149,7 @@ def load_workspace(explicit_root: Path | None = None) -> WorkspaceConfig | None:
         drive_top_files=drive_top_files,
         drive_extra_dirs=drive_extra_dirs,
         drive_skip_dirs=drive_skip_dirs,
+        drive_whitelist_file=drive_whitelist_file,
         nodes=nodes,
     )
 
@@ -163,7 +171,6 @@ def validate_graph(ws: WorkspaceConfig) -> list[str]:
             if n.kind == "shared" and dep.kind == "work":
                 errors.append(f"[{n.id}] Lower shared layer must not depend on work node '{dep_id}'")
 
-    # Cycle detection (3-color DFS)
     state: dict[str, int] = {}
 
     def dfs(nid: str, trail: list[str]) -> None:
@@ -191,12 +198,14 @@ def validate_graph(ws: WorkspaceConfig) -> list[str]:
 def inspect_node_status(ws: WorkspaceConfig, node: WorkspaceNode) -> dict[str, Any]:
     rdir = node.repo_dir(ws.root)
     pdir = node.project_dir(ws.root)
+    pcfg = load_yaml(pdir / "project.yaml") or {}
     info: dict[str, Any] = {
         "id": node.id,
         "kind": node.kind,
         "rating": node.rating,
         "drive": node.drive,
         "exists": pdir.is_dir(),
+        "tool_ref": str(pcfg.get("tool_ref") or "-"),
         "is_git": (rdir / ".git").exists(),
         "branch": "-",
         "dirty": 0,
@@ -216,8 +225,10 @@ def run_doctor(ws: WorkspaceConfig) -> list[str]:
     issues: list[str] = validate_graph(ws)
     if not ws.tool_root.is_dir():
         issues.append(f"tool_root missing: {ws.tool_root}")
+
     for n in ws.nodes.values():
         rdir = n.repo_dir(ws.root)
+        pdir = n.project_dir(ws.root)
         if n.git and not (rdir / ".git").exists():
             issues.append(f"[{n.id}] Declared git=true but missing .git in {rdir}")
         if n.git and n.remote and (rdir / ".git").exists():
@@ -225,7 +236,34 @@ def run_doctor(ws: WorkspaceConfig) -> list[str]:
             actual = rm.stdout.strip() if rm.returncode == 0 else ""
             if actual != n.remote:
                 issues.append(f"[{n.id}] origin mismatch: actual={actual!r} expected={n.remote!r}")
-    # Flag duplicate tavern_cli/ or schemas/ living outside tool_root
+
+        # Verify thin-instance contract: zero nested .git, explicit tool_ref, zero duplicated tool files
+        if rdir.is_dir():
+            nested_gits = [
+                g for g in rdir.rglob(".git")
+                if g.parent.resolve() != rdir
+            ]
+            if nested_gits:
+                issues.append(f"[{n.id}] Nested .git detected (must stay flat): {[str(g.relative_to(ws.root)) for g in nested_gits[:3]]}")
+
+        if pdir.is_dir():
+            pfile = pdir / "project.yaml"
+            if not pfile.is_file():
+                issues.append(f"[{n.id}] Missing project.yaml in {pdir.relative_to(ws.root)}")
+            else:
+                pcfg = load_yaml(pfile) or {}
+                if not pcfg.get("tool_ref"):
+                    issues.append(f"[{n.id}] project.yaml missing tool_ref (thin-instance binding to sd fork)")
+
+            for dup_name in ("tavern_cli", "schemas", "@types", "node_modules", "tavern_sync.mjs", "webpack.config.ts"):
+                for base_chk in {rdir, pdir}:
+                    cand = base_chk / dup_name
+                    if cand.resolve().parent == ws.tool_root:
+                        continue
+                    if cand.exists() and (cand.is_file() or (cand.is_dir() and any(cand.iterdir()))):
+                        issues.append(f"[{n.id}] Duplicate tool artifact outside tool_root: {cand.relative_to(ws.root)}")
+
+    # Also catch any stray top-level duplicate CLI/schema folders outside tool_root
     for dup_name in ("tavern_cli", "schemas"):
         for cand in sorted(ws.root.glob(f"*/{dup_name}")):
             if cand.resolve().parent == ws.tool_root:

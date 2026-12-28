@@ -7,10 +7,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
+from .blueprint import sync_project_blueprint
 from .export_md import export_stagedog_bundle_to_md, splice_worldbook_and_preset
+from .skills import run_skills_command
 from .merge import (
     check_schema_dict,
     dump_yaml,
@@ -31,12 +34,8 @@ from .workspace import (
 
 FRAMEWORK = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMAS = FRAMEWORK / "schemas"
+PROJECT_TEMPLATES = FRAMEWORK / "project_templates"
 STANDARD_DOMAINS = ("characters", "locations", "events", "relations", "mechanics")
-
-# Allowed extra top-level keys on sparse layers per domain
-ALLOWED_LAYER_EXTRA_KEYS: dict[str, set[str]] = {
-    "characters": {"专项控制面挂载"},
-}
 
 # SillyTavern native runtime macros always permitted in SSOT YAML
 BUILTIN_RUNTIME_MACROS = {"user", "char"}
@@ -55,7 +54,8 @@ MACRO_RE = re.compile(r"\{\{([^{}]+)\}\}")
 DUP_MACRO_RE = re.compile(r"(\{\{[^{}]+\}\})\s*\1")
 BAD_LIST_CONCAT_RE = re.compile(r"(?:\n-\s|\s-\s[^A-Za-z0-9_])")
 
-NSFW_CHAR_KEYS = {"专项控制面挂载", "私下暗涌", "亲密图谱"}
+DEFAULT_ISOLATED_SCOPE = "nsfw_only"
+DEFAULT_APPENDIX_HEADING = "# 【第二部分：独立非 SFW 扩展层（与 SFW 物理隔离）】"
 
 
 def _ctx() -> tuple[WorkspaceConfig | None, Path, Path, Path, str]:
@@ -86,6 +86,36 @@ def _rel_label(path: Path, root: Path) -> str:
 
 def load_project_config(project_dir: Path) -> dict[str, Any]:
     return load_yaml(project_dir / "project.yaml") or {}
+
+
+def load_isolation_config(project_dir: Path) -> dict[str, Any]:
+    """Load config-driven SFW/NSFW isolation rules from project.yaml (zero hardcoded project terms)."""
+    cfg = load_project_config(project_dir)
+    raw = cfg.get("isolation") or {}
+    if not isinstance(raw, dict):
+        raw = {}
+    scope_val = str(raw.get("scope_value") or DEFAULT_ISOLATED_SCOPE)
+    nsfw_keys = {str(k) for k in (raw.get("nsfw_keys") or ())}
+    leak_kws = [str(k) for k in (raw.get("leak_keywords") or ())]
+    for k in sorted(nsfw_keys):
+        if k and k not in leak_kws:
+            leak_kws.append(k)
+    if scope_val and scope_val not in leak_kws:
+        leak_kws.append(scope_val)
+    return {
+        "scope_value": scope_val,
+        "nsfw_keys": nsfw_keys,
+        "leak_keywords": leak_kws,
+        "appendix_heading": str(raw.get("appendix_heading") or DEFAULT_APPENDIX_HEADING),
+    }
+
+
+def load_compact_config(project_dir: Path) -> dict[str, Any]:
+    cfg = load_project_config(project_dir)
+    exp = cfg.get("export") or {}
+    if isinstance(exp, dict) and isinstance(exp.get("compact"), dict):
+        return exp["compact"]
+    return {}
 
 
 def parse_set_overrides(items: list[str] | None) -> dict[str, str]:
@@ -288,12 +318,12 @@ def cmd_workspace(args: argparse.Namespace) -> int:
     if args.action == "status":
         print(f"Workspace: {ws.name} ({ws.root})")
         print(f"Tool root: {ws.tool_root}")
-        print(f"{'ID':<14} {'KIND':<8} {'RATING':<6} {'GIT':<14} {'DIRTY':<6} {'DRIVE':<6} REMOTE")
+        print(f"{'ID':<14} {'KIND':<8} {'RATING':<6} {'GIT':<10} {'DIRTY':<6} {'DRIVE':<6} {'TOOL_REF':<38} REMOTE")
         for n in ws.filter_nodes(kind=args.kind, rating=args.rating):
             st = inspect_node_status(ws, n)
             git_col = st["branch"] if st["is_git"] else "(no git)"
             dirty_col = str(st["dirty"]) if st["is_git"] else "-"
-            print(f"{st['id']:<14} {st['kind']:<8} {st['rating']:<6} {git_col:<14} {dirty_col:<6} {str(st['drive']):<6} {st['remote']}")
+            print(f"{st['id']:<14} {st['kind']:<8} {st['rating']:<6} {git_col:<10} {dirty_col:<6} {str(st['drive']):<6} {st['tool_ref']:<38} {st['remote']}")
         return 0
     if args.action == "graph":
         errs = validate_graph(ws)
@@ -496,7 +526,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 def _run_tavern_sync_bundle(ts_path: Path, config_dir: Path, target_name: str) -> int:
-    """Run StageDog tavern_sync.mjs bundle scoped to config_dir (it reads tavern_sync.yaml beside the script)."""
+    """Run upstream tavern_sync.mjs scoped to Derived config_dir (upstream resolves tavern_sync.yaml beside itself and has no --config flag)."""
     abs_dir = config_dir.resolve()
     staged_mjs = abs_dir / ".tavern_sync.mjs"
     shutil.copy2(ts_path, staged_mjs)
@@ -574,6 +604,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 
 def cmd_export_md(args: argparse.Namespace) -> int:
     _, _, _, derived_root, _ = _ctx()
+    iso_cfg: dict[str, Any] = {"scope_value": DEFAULT_ISOLATED_SCOPE, "nsfw_keys": set(), "leak_keywords": [DEFAULT_ISOLATED_SCOPE], "appendix_heading": DEFAULT_APPENDIX_HEADING}
     if args.worldbook_file:
         wb_path = Path(args.worldbook_file).resolve()
         if not wb_path.is_file():
@@ -589,17 +620,26 @@ def cmd_export_md(args: argparse.Namespace) -> int:
             return 1
         pdir = _resolve_project(args.project)
         cfg = load_project_config(pdir)
+        iso_cfg = load_isolation_config(pdir)
+        cmp_cfg = load_compact_config(pdir)
         work_name = cfg.get("name") or pdir.name
         bundle_dir = Path(args.bundle).resolve() if args.bundle else (derived_root / work_name / "stagedog" / args.branch)
         if args.rebuild or args.set or not (bundle_dir / "index.yaml").is_file():
             _build_single_project(pdir, args.branch, args.stage, bundle_dir, parse_set_overrides(args.set))
         domains = [d.strip() for d in args.domains.split(",") if d.strip()] if args.domains else None
         title = args.title if args.title is not None else f"{work_name}（{args.branch}）世界书设定总集"
-        md_text, nsfw_text, stats = export_stagedog_bundle_to_md(bundle_dir, title=title, domains=domains, profile=args.profile)
+        md_text, nsfw_text, stats = export_stagedog_bundle_to_md(
+            bundle_dir,
+            title=title,
+            domains=domains,
+            profile=args.profile,
+            isolation_cfg={"scope_value": iso_cfg["scope_value"], "nsfw_keys": sorted(iso_cfg["nsfw_keys"])},
+            compact_cfg=cmp_cfg,
+        )
         default_out = bundle_dir / ("export-compact-20k.md" if args.profile == "compact-20k" else "export-readable.md")
 
-    for leak_kw in ("专项控制面挂载", "nsfw_only", "mnp-control-plane", "亲密图谱", "私下暗涌"):
-        if leak_kw in md_text:
+    for leak_kw in iso_cfg["leak_keywords"]:
+        if leak_kw and leak_kw in md_text:
             print(f"[FAIL] Export SFW isolation violated: found '{leak_kw}' in Part 1 SFW body", file=sys.stderr)
             return 1
 
@@ -609,9 +649,14 @@ def cmd_export_md(args: argparse.Namespace) -> int:
             print(f"Preset file not found: {preset_path}", file=sys.stderr)
             return 1
         preset_text = preset_path.read_text(encoding="utf-8")
-        md_text = splice_worldbook_and_preset(md_text, preset_text, nsfw_appendix_md=nsfw_text)
+        md_text = splice_worldbook_and_preset(
+            md_text,
+            preset_text,
+            nsfw_appendix_md=nsfw_text,
+            appendix_heading=iso_cfg["appendix_heading"],
+        )
     elif nsfw_text:
-        md_text = md_text.strip() + "\n\n# 【第二部分：独立 NSFW 专项控制面与角色挂载（与 SFW 物理隔离）】\n\n" + nsfw_text.strip() + "\n"
+        md_text = md_text.strip() + f"\n\n{iso_cfg['appendix_heading']}\n\n" + nsfw_text.strip() + "\n"
 
     out_path = Path(args.out).resolve() if args.out else default_out
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -743,10 +788,10 @@ def _scan_macros_and_hygiene(
     return hits
 
 
-def _is_nsfw_entity(data: dict[str, Any]) -> bool:
+def _is_isolated_entity(data: dict[str, Any], scope_value: str = DEFAULT_ISOLATED_SCOPE) -> bool:
     for id_key in ("机制标识", "角色标识", "事件标识", "关系标识", "地点标识"):
         blk = data.get(id_key)
-        if isinstance(blk, dict) and blk.get("作用域") == "nsfw_only":
+        if isinstance(blk, dict) and blk.get("作用域") == scope_value:
             return True
     return False
 
@@ -771,6 +816,9 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
     root_ref = ws_root or (ws.root if ws else pdir.parent)
     rel_proj = _rel_label(pdir, root_ref)
     cfg = load_project_config(pdir)
+    iso_cfg = load_isolation_config(pdir)
+    scope_val = iso_cfg["scope_value"]
+    nsfw_keys = iso_cfg["nsfw_keys"]
     declared_placeholders = cfg.get("placeholders") or {}
     allowed_macros = set(BUILTIN_RUNTIME_MACROS) | (set(declared_placeholders.keys()) if isinstance(declared_placeholders, dict) else set())
     forbidden_names = [str(x) for x in (cfg.get("forbidden_names") or []) if str(x).strip()]
@@ -883,7 +931,7 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                         if hyg:
                             errors.append(f"[{rel_proj}] {rel_y}: {hyg[:4]}")
 
-                    is_nsfw_layer = is_nsfw_file or _is_nsfw_entity(ydata)
+                    is_nsfw_layer = is_nsfw_file or _is_isolated_entity(ydata, scope_val)
                     if is_base:
                         stats["entities"] += 1
                         if schema:
@@ -893,17 +941,17 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                             extras = find_extra_keys(schema, ydata)
                             if extras:
                                 errors.append(f"[{rel_proj}] {rel_y} extra undeclared keys: {extras[:6]}")
-                        if not _is_nsfw_entity(ydata):
-                            leaked_keys = sorted(set(ydata.keys()) & NSFW_CHAR_KEYS)
+                        if not _is_isolated_entity(ydata, scope_val):
+                            leaked_keys = sorted(set(ydata.keys()) & nsfw_keys)
                             if leaked_keys:
-                                errors.append(f"[{rel_proj}] SFW base {rel_y} contains NSFW keys: {leaked_keys}")
+                                errors.append(f"[{rel_proj}] SFW base {rel_y} contains isolated keys: {leaked_keys}")
                     else:
                         if not ydata:
                             errors.append(f"[{rel_proj}] Sparse layer {rel_y} is empty")
                         if not is_nsfw_layer:
-                            leaked_keys = sorted(set(ydata.keys()) & NSFW_CHAR_KEYS)
+                            leaked_keys = sorted(set(ydata.keys()) & nsfw_keys)
                             if leaked_keys:
-                                errors.append(f"[{rel_proj}] Non-NSFW layer {rel_y} contains NSFW keys: {leaked_keys}")
+                                errors.append(f"[{rel_proj}] Non-NSFW layer {rel_y} contains isolated keys: {leaked_keys}")
 
     bdir = pdir / "branches"
     if bdir.is_dir():
@@ -957,11 +1005,11 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                     merged, _ = resolve_entity(pdir, dom, eid, branch_name, ws=ws)
                     if not merged:
                         continue
-                    if _is_nsfw_entity(merged):
-                        errors.append(f"[{rel_proj}] SFW branch '{branch_name}' leaked nsfw_only entity {dom}/{eid}")
-                    leaked = sorted(set(merged.keys()) & NSFW_CHAR_KEYS)
+                    if _is_isolated_entity(merged, scope_val):
+                        errors.append(f"[{rel_proj}] SFW branch '{branch_name}' leaked isolated ({scope_val}) entity {dom}/{eid}")
+                    leaked = sorted(set(merged.keys()) & nsfw_keys)
                     if leaked:
-                        errors.append(f"[{rel_proj}] SFW branch '{branch_name}' leaked NSFW keys {leaked} in {dom}/{eid}")
+                        errors.append(f"[{rel_proj}] SFW branch '{branch_name}' leaked isolated keys {leaked} in {dom}/{eid}")
 
     return errors, stats
 
@@ -969,13 +1017,14 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
 def discover_all_projects(ws: WorkspaceConfig | None, ws_root: Path, *, kind: str | None = None, rating: str | None = None) -> list[Path]:
     if ws is not None:
         return [n.project_dir(ws.root) for n in ws.filter_nodes(kind=kind, rating=rating, require_project_dir=True)]
+    skip_names = {FRAMEWORK.name, "node_modules", "dist", "build", "examples", "project_templates", "__pycache__"}
     candidates: set[Path] = set()
     for marker in ("entities", "entries", "branches"):
         for p in ws_root.rglob(marker):
             if not p.is_dir():
                 continue
             rel_parts = p.relative_to(ws_root).parts
-            if any(part.startswith(".") or part in {"_framework", "Presets", "Reports", "StageDog-fork", "node_modules", "dist"} for part in rel_parts):
+            if any(part.startswith(".") or part in skip_names for part in rel_parts):
                 continue
             if "entities" in rel_parts and p.name == "branches":
                 continue
@@ -1068,14 +1117,22 @@ def build_drive_whitelist(out_file: Path) -> int:
                     if f.is_file() and "__pycache__" not in f.parts and not f.name.endswith(".pyc"):
                         files.add(f.relative_to(ws_root).as_posix())
 
+    out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text("\n".join(sorted(files)) + "\n", encoding="utf-8", newline="\n")
     print(f"Whitelist generated: {len(files)} files -> {out_file}")
     return len(files)
 
 
+def _whitelist_path(ws: WorkspaceConfig | None, ws_root: Path) -> Path:
+    if ws is not None:
+        return ws.drive_whitelist_file
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", ws_root.name) or "tavern"
+    return Path(tempfile.gettempdir()) / f"{safe_name}-drive-files.txt"
+
+
 def cmd_drive(args: argparse.Namespace) -> int:
-    _, ws_root, _, _, drive_remote = _ctx()
-    wl = Path("/tmp/project-tavern-drive-files.txt")
+    ws, ws_root, _, _, drive_remote = _ctx()
+    wl = _whitelist_path(ws, ws_root)
     if args.action == "whitelist":
         build_drive_whitelist(wl)
         return 0
@@ -1109,7 +1166,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if ws is None:
         print("[FAIL] sync requires workspace.yaml", file=sys.stderr)
         return 1
-    wl = Path("/tmp/project-tavern-drive-files.txt")
+    wl = _whitelist_path(ws, ws.root)
     build_drive_whitelist(wl)
     stale_prefixes = tuple(
         [*(n.path for n in ws.nodes.values() if n.drive), *ws.drive_extra_dirs]
@@ -1126,6 +1183,107 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 return rc
         return sync_all(ws, wl, stale_prefixes, prune_stale=args.prune_stale)
     return 1
+
+
+def _render_tmpl(text: str, mapping: dict[str, str]) -> str:
+    out = text
+    for k, v in mapping.items():
+        out = out.replace(f"@@{k}@@", v)
+    return out
+
+
+def cmd_init_project(args: argparse.Namespace) -> int:
+    """Scaffold or upgrade a thin sd-fork project instance (zero duplicated CLI/schemas/node_modules)."""
+    if not PROJECT_TEMPLATES.is_dir():
+        print(f"[FAIL] project_templates/ missing in {FRAMEWORK}", file=sys.stderr)
+        return 1
+    target = Path(args.target).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    name = args.name or target.name
+    tool_ref = args.tool_ref or "jiozhaoyue/tavern_helper_template@main"
+    repo_part, _, ref_part = tool_ref.partition("@")
+    ref_part = ref_part or "main"
+    nsfw_extra = ""
+    if args.rating == "nsfw":
+        nsfw_extra = "\nisolation:\n  scope_value: nsfw_only\n  nsfw_keys: []\n"
+    mapping = {
+        "NAME": name,
+        "TOOL_REF": tool_ref,
+        "TOOL_REPO": repo_part,
+        "TOOL_GIT_REF": ref_part,
+        "BRANCH": args.branch,
+        "UNIVERSE_LINE": f"universe: {args.universe}\n" if args.universe else "",
+        "SHARED_LINE": f"shared_root: {args.shared_root}\n" if args.shared_root else "",
+        "NSFW_BLOCK": nsfw_extra,
+    }
+
+    template_map = [
+        ("project.yaml.tmpl", "project.yaml"),
+        ("ignore.tmpl", ".ignore"),
+        ("ignore.tmpl", ".rgignore"),
+        ("ignore.tmpl", ".fdignore"),
+        ("gitignore.tmpl", ".gitignore"),
+        ("originals_README.md", "originals/README.md"),
+        ("docs_README.md", "docs/README.md"),
+    ]
+    if args.with_ci:
+        template_map.extend([
+            ("project_ci.yaml.tmpl", ".github/workflows/project_ci.yaml"),
+            ("project.templatesyncignore", ".github/.templatesyncignore"),
+        ])
+
+    written = 0
+    for src_name, dst_rel in template_map:
+        src_p = PROJECT_TEMPLATES / src_name
+        dst_p = target / dst_rel
+        if dst_p.exists() and not args.force:
+            continue
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        dst_p.write_text(_render_tmpl(src_p.read_text(encoding="utf-8"), mapping), encoding="utf-8", newline="\n")
+        written += 1
+
+    for dom in STANDARD_DOMAINS:
+        (target / "entities" / dom).mkdir(parents=True, exist_ok=True)
+    (target / "branches").mkdir(parents=True, exist_ok=True)
+    print(f"init-project complete: {target} (name={name}, tool_ref={tool_ref}, files_written={written})")
+    return 0
+
+
+def cmd_sync_blueprint(args: argparse.Namespace) -> int:
+    ws, ws_root, _, _, _ = _ctx()
+    if args.all:
+        if ws is not None:
+            cand_dirs = [n.project_dir(ws.root) for n in ws.filter_nodes(kind=args.kind, rating=args.rating, require_project_dir=False)]
+        else:
+            cand_dirs = discover_all_projects(ws, ws_root, kind=args.kind, rating=args.rating)
+        targets = [p for p in cand_dirs if (load_project_config(p)).get("blueprint")]
+    else:
+        if not args.project:
+            print("Provide <project> (or node id) or --all", file=sys.stderr)
+            return 1
+        targets = [_resolve_project(args.project)]
+
+    total_actions = 0
+    all_errors: list[str] = []
+    for t in targets:
+        actions, errs = sync_project_blueprint(t, get_schema_for_domain, PROJECT_TEMPLATES, check_only=args.check)
+        total_actions += len(actions)
+        all_errors.extend(errs)
+        for a in actions:
+            print(f"[BLUEPRINT] {_rel_label(t, ws_root)}: {a}")
+    if all_errors:
+        for e in all_errors:
+            print(f"[FAIL] {e}", file=sys.stderr)
+        print(f"[FAIL] sync-blueprint found {len(all_errors)} drift issue(s) across {len(targets)} project(s)", file=sys.stderr)
+        return 1
+    mode = "check" if args.check else "sync"
+    print(f"[PASS] sync-blueprint {mode} ({len(targets)} project(s), {total_actions} change(s))")
+    return 0
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    _, ws_root, _, derived_root, _ = _ctx()
+    return run_skills_command(args.action, ws_root, derived_root)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1213,6 +1371,30 @@ def main(argv: list[str] | None = None) -> int:
     p_syn.add_argument("--prune-stale", action="store_true", help="Quarantine stale Drive files to _trash/YYYY-MM-DD/")
     p_syn.add_argument("--skip-check", action="store_true")
     p_syn.set_defaults(func=cmd_sync)
+
+    p_init = sub.add_parser("init-project", help="Scaffold a thin sd-fork project instance (zero tool duplication)")
+    p_init.add_argument("target", help="Target project directory")
+    p_init.add_argument("--name", default=None)
+    p_init.add_argument("--universe", default=None)
+    p_init.add_argument("--shared-root", default=None)
+    p_init.add_argument("--rating", choices=["sfw", "nsfw"], default="sfw")
+    p_init.add_argument("--branch", default="main")
+    p_init.add_argument("--tool-ref", default="jiozhaoyue/tavern_helper_template@main")
+    p_init.add_argument("--with-ci", action="store_true", help="Generate .github/workflows/project_ci.yaml calling reusable workflow")
+    p_init.add_argument("--force", action="store_true")
+    p_init.set_defaults(func=cmd_init_project)
+
+    p_bp = sub.add_parser("sync-blueprint", help="Non-destructively sync or check projects against a shared universe blueprint.yaml")
+    p_bp.add_argument("project", nargs="?", default=None)
+    p_bp.add_argument("--all", action="store_true")
+    p_bp.add_argument("--kind", default=None)
+    p_bp.add_argument("--rating", default=None)
+    p_bp.add_argument("--check", action="store_true")
+    p_bp.set_defaults(func=cmd_sync_blueprint)
+
+    p_sk = sub.add_parser("skills", help="Pull, distribute, and verify external skill sources across harnesses from workspace.yaml")
+    p_sk.add_argument("action", choices=["update", "sync", "verify"])
+    p_sk.set_defaults(func=cmd_skills)
 
     args = ap.parse_args(argv)
     return args.func(args)

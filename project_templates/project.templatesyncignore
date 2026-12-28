@@ -1,0 +1,14 @@
+# Thin-instance ignore list (only synced against your sd-fork base, never directly against StageDog upstream)
+project.yaml
+entities/**
+branches/**
+originals/**
+src/**
+docs/**
+AGENTS.md
+README.md
+.ignore
+.rgignore
+.fdignore
+.gitignore
+.github/workflows/project_ci.yaml
