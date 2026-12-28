@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Check example demo
+        run: |
+          tavern-cli check examples/minimal_demo
+          tavern-cli docs-gen examples/minimal_demo --check
+      - name: Build SFW & NSFW branches and verify placeholder + isolation
+        run: |
+          tavern-cli build examples/minimal_demo --branch main --out /tmp/out_main
+          tavern-cli build examples/minimal_demo --branch main-nsfw --out /tmp/out_nsfw
+          tavern-cli build examples/minimal_demo --branch main --out /tmp/out_custom --set guide_name=林深
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+          for md in Path("/tmp/out_main/entries").rglob("*.md"):
+              t = md.read_text(encoding="utf-8")
+              assert "私下暗涌" not in t and "亲密图谱" not in t and "{{guide_name}}" not in t
+              assert "向导" in t or "咖啡馆" in t or "完全成年人" in t
+          nsfw_md = Path("/tmp/out_nsfw/entries/characters/demo_guide.md").read_text(encoding="utf-8")
+          assert "亲密图谱" in nsfw_md and "私下暗涌" in nsfw_md
+          custom_idx = yaml.safe_load(Path("/tmp/out_custom/index.yaml").read_text(encoding="utf-8"))
+          entry = [it for g in custom_idx["条目"] for it in g["条目"] if "demo_guide" in it["文件"]][0]
+          assert entry["名称"] == "林深"
+          assert "接待员" in entry["激活策略"]["关键字"]
+          print("CI verification passed!")
+          PY

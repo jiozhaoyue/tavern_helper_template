@@ -1,0 +1,17 @@
+name: minimal_demo
+naming_style: strict_underscore
+domains:
+- characters
+- locations
+- events
+- relations
+- mechanics
+forbidden_names:
+- 示例旧名
+placeholders:
+  guide_name:
+    default: 向导
+    aliases:
+    - 向导
+    - 接待员
+    - Guide

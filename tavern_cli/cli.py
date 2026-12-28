@@ -1,0 +1,1046 @@
+"""Main entrypoint for unified tavern-cli (StageDog overlay)."""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from .export_md import export_stagedog_bundle_to_md, splice_worldbook_and_preset
+from .merge import (
+    check_schema_dict,
+    dump_yaml,
+    find_compound_keys,
+    find_extra_keys,
+    load_yaml,
+    merge_values,
+    sync_schema_dict,
+)
+
+PROJECT_TAVERN = Path(os.environ.get("TAVERN_WORKSPACE_ROOT", Path.cwd()))
+FRAMEWORK = Path(__file__).resolve().parent.parent
+DEFAULT_SCHEMAS = FRAMEWORK / "schemas"
+ASSETS_ROOT = Path(os.environ.get("TAVERN_ASSETS_ROOT", PROJECT_TAVERN / "assets"))
+DERIVED_ROOT = Path(os.environ.get("TAVERN_DERIVED_ROOT", PROJECT_TAVERN / "derived"))
+STANDARD_DOMAINS = ("characters", "locations", "events", "relations", "mechanics")
+DRIVE_REMOTE = os.environ.get("TAVERN_DRIVE_REMOTE", "")
+
+# Allowed extra top-level keys on sparse layers per domain
+ALLOWED_LAYER_EXTRA_KEYS: dict[str, set[str]] = {
+    "characters": {"专项控制面挂载"},
+}
+
+# SillyTavern native runtime macros always permitted in SSOT YAML
+BUILTIN_RUNTIME_MACROS = {"user", "char"}
+
+# SillyTavern runtime trigger keys forbidden in SSOT entity YAMLs
+FORBIDDEN_ST_KEYS = {
+    "sticky", "cooldown", "delay", "selectiveLogic", "scan_depth", "scanDepth",
+    "probability", "insertion_order", "activation_strategy",
+    "激活策略", "扫描深度", "激活概率", "插入位置", "蓝灯", "绿灯",
+}
+FORBIDDEN_ST_INLINE_RE = re.compile(
+    r"(?i)\b(?:sticky|cooldown|selectiveLogic|scan_depth)\s*[:=]\s*\d+"
+)
+
+MACRO_RE = re.compile(r"\{\{([^{}]+)\}\}")
+DUP_MACRO_RE = re.compile(r"(\{\{[^{}]+\}\})\s*\1")
+BAD_LIST_CONCAT_RE = re.compile(r"(?:\n-\s|\s-\s[^A-Za-z0-9_])")
+
+NSFW_CHAR_KEYS = {"专项控制面挂载", "私下暗涌", "亲密图谱"}
+
+
+def load_project_config(project_dir: Path) -> dict[str, Any]:
+    return load_yaml(project_dir / "project.yaml") or {}
+
+
+def parse_set_overrides(items: list[str] | None) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise SystemExit(f"Invalid --set value '{raw}' (expected key=value)")
+        k, v = raw.split("=", 1)
+        overrides[k.strip()] = v.strip()
+    return overrides
+
+
+def load_placeholders(
+    project_dir: Path,
+    branch_cfg: dict[str, Any] | None = None,
+    cli_overrides: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Return (resolved_values, trigger_aliases_by_key) from project/branch/CLI."""
+    cfg = load_project_config(project_dir)
+    declared = cfg.get("placeholders") or {}
+    values: dict[str, str] = {}
+    aliases: dict[str, list[str]] = {}
+    if isinstance(declared, dict):
+        for key, spec in declared.items():
+            ks = str(key)
+            if isinstance(spec, dict):
+                default_val = str(spec.get("default", "")).strip()
+                explicit_val = str(spec.get("value", "")).strip() if spec.get("value") is not None else ""
+                values[ks] = explicit_val or default_val
+                als = [str(a).strip() for a in (spec.get("aliases") or []) if str(a).strip()]
+                if default_val and default_val not in als:
+                    als.append(default_val)
+                aliases[ks] = als
+            elif isinstance(spec, str):
+                values[ks] = spec.strip()
+                aliases[ks] = [spec.strip()] if spec.strip() else []
+
+    if branch_cfg and isinstance(branch_cfg.get("placeholders"), dict):
+        for k, v in branch_cfg["placeholders"].items():
+            if v is not None and str(v).strip():
+                values[str(k)] = str(v).strip()
+
+    for k, v in (cli_overrides or {}).items():
+        if v:
+            values[k] = v
+
+    return values, aliases
+
+
+def render_placeholders(obj: Any, values: dict[str, str]) -> Any:
+    """Substitute declared {{key}} placeholders while leaving {{user}} / {{char}} intact."""
+    if not values:
+        return obj
+    if isinstance(obj, str):
+        def _sub(match: re.Match[str]) -> str:
+            name = match.group(1).strip()
+            if name in BUILTIN_RUNTIME_MACROS:
+                return match.group(0)
+            if name in values and values[name]:
+                return values[name]
+            return match.group(0)
+        return MACRO_RE.sub(_sub, obj)
+    if isinstance(obj, list):
+        return [render_placeholders(x, values) for x in obj]
+    if isinstance(obj, dict):
+        return {k: render_placeholders(v, values) for k, v in obj.items()}
+    return obj
+
+
+def _referenced_placeholder_keys(obj: Any) -> set[str]:
+    found: set[str] = set()
+    if isinstance(obj, str):
+        for m in MACRO_RE.finditer(obj):
+            name = m.group(1).strip()
+            if name not in BUILTIN_RUNTIME_MACROS:
+                found.add(name)
+    elif isinstance(obj, list):
+        for item in obj:
+            found.update(_referenced_placeholder_keys(item))
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            found.update(_referenced_placeholder_keys(v))
+    return found
+
+
+def get_schema_for_domain(project_dir: Path, domain: str) -> dict[str, Any] | None:
+    local_override = project_dir / "schemas" / f"{domain}.yaml"
+    if local_override.is_file():
+        return load_yaml(local_override)
+    std = DEFAULT_SCHEMAS / f"{domain}.yaml"
+    if std.is_file():
+        return load_yaml(std)
+    return None
+
+
+def resolve_branch_stack(
+    project_dir: Path,
+    branch: str,
+    stage: str | None = None,
+    *,
+    strict: bool = True,
+) -> list[tuple[Path, str]]:
+    """Return ordered list of (root_dir, layer_relpath) to overlay for every entity."""
+    bfile = project_dir / "branches" / f"{branch}.yaml"
+    if not bfile.is_file():
+        raise SystemExit(f"Branch manifest not found: {bfile}")
+    bcfg = load_yaml(bfile) or {}
+    stack_specs = bcfg.get("stack", ["base"])
+    resolved: list[tuple[Path, str]] = []
+    ext_roots = bcfg.get("external_roots") or {}
+    for item in stack_specs:
+        if isinstance(item, str):
+            if ":" in item:
+                prefix, layer_key = item.split(":", 1)
+                if prefix == "shared":
+                    rel = bcfg.get("shared_root", "../_shared")
+                elif prefix in ext_roots:
+                    rel = ext_roots[prefix]
+                else:
+                    raise SystemExit(f"Unknown external root prefix '{prefix}' in {bfile}")
+                ext_dir = (project_dir / rel).resolve()
+                if strict and not (ext_dir / "entities").is_dir():
+                    raise SystemExit(
+                        f"External root '{prefix}' ({rel} -> {ext_dir}) missing entities/ directory in {bfile}"
+                    )
+                resolved.append((ext_dir, layer_key))
+            else:
+                resolved.append((project_dir, item))
+    if stage:
+        resolved.append((project_dir, f"stages/{stage}"))
+        resolved.append((project_dir, f"branches/{branch}/stages/{stage}"))
+    return resolved
+
+
+def collect_entities(roots: list[Path]) -> list[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for root in roots:
+        ent_root = root / "entities"
+        if not ent_root.is_dir():
+            continue
+        for dom_dir in sorted(ent_root.iterdir()):
+            if not dom_dir.is_dir():
+                continue
+            for eid_dir in sorted(dom_dir.iterdir()):
+                if eid_dir.is_dir():
+                    found.add((dom_dir.name, eid_dir.name))
+    return sorted(found)
+
+
+def resolve_entity(
+    project_dir: Path,
+    domain: str,
+    entity_id: str,
+    branch: str,
+    stage: str | None = None,
+    *,
+    track_prov: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    stack = resolve_branch_stack(project_dir, branch, stage)
+    prov: dict[str, str] = {}
+    acc: Any = None
+    for root_dir, layer_key in stack:
+        ent_dir = root_dir / "entities" / domain / entity_id
+        cand = ent_dir / f"{layer_key}.yaml"
+        if not cand.is_file():
+            continue
+        data = load_yaml(cand)
+        src_label = str(cand.relative_to(PROJECT_TAVERN)) if PROJECT_TAVERN in cand.parents else str(cand)
+        if acc is None:
+            acc = merge_values({}, data, source=src_label, prov=prov if track_prov else None)
+        else:
+            acc = merge_values(acc, data, source=src_label, prov=prov if track_prov else None)
+    return acc, prov
+
+
+def cmd_sync_schema(args: argparse.Namespace) -> int:
+    pdir = Path(args.project).resolve()
+    ent_root = pdir / "entities"
+    if not ent_root.is_dir():
+        print(f"No entities/ directory in {pdir}", file=sys.stderr)
+        return 1
+    domains = [args.domain] if args.domain else sorted(d.name for d in ent_root.iterdir() if d.is_dir())
+    changed_files = 0
+    for dom in domains:
+        schema = get_schema_for_domain(pdir, dom)
+        if not schema:
+            continue
+        dom_dir = ent_root / dom
+        if not dom_dir.is_dir():
+            continue
+        for eid_dir in sorted(dom_dir.iterdir()):
+            if not eid_dir.is_dir():
+                continue
+            base_file = eid_dir / "base.yaml"
+            if not base_file.is_file():
+                continue
+            current = load_yaml(base_file) or {}
+            merged, added = sync_schema_dict(schema, current)
+            if added:
+                changed_files += 1
+                print(f"[SYNC] {base_file.relative_to(pdir)}: +{len(added)} keys ({', '.join(added[:6])})")
+                if not args.dry_run:
+                    base_file.write_text(dump_yaml(merged), encoding="utf-8", newline="\n")
+    print(f"sync-schema complete: {changed_files} base.yaml updated (dry_run={args.dry_run})")
+    return 0
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    pdir = Path(args.project).resolve()
+    if "/" not in args.entity:
+        print("Entity must be <domain>/<entity_id>, e.g. characters/gotoh-hitori", file=sys.stderr)
+        return 1
+    domain, entity_id = args.entity.split("/", 1)
+    data, prov = resolve_entity(pdir, domain, entity_id, args.branch, args.stage, track_prov=args.provenance)
+    if data is None:
+        print(f"Entity {args.entity} disabled or not found in branch={args.branch}")
+        return 1
+    if args.resolve or args.set:
+        bcfg = load_yaml(pdir / "branches" / f"{args.branch}.yaml") or {}
+        ph_vals, _ = load_placeholders(pdir, bcfg, parse_set_overrides(args.set))
+        data = render_placeholders(data, ph_vals)
+    print(dump_yaml(data))
+    if args.provenance:
+        print("# === PROVENANCE ===")
+        for k, v in sorted(prov.items()):
+            print(f"# {k} <- {v}")
+    return 0
+
+
+def extract_keywords(
+    domain: str,
+    entity_id: str,
+    data: dict[str, Any],
+    *,
+    extra_keys: list[str] | None = None,
+) -> tuple[str, list[str], bool]:
+    """Derive default StageDog entry name, keywords, and constant flag from entity content."""
+    id_block = None
+    for k in ("角色标识", "地点标识", "事件标识", "关系标识", "机制标识"):
+        if isinstance(data.get(k), dict):
+            id_block = data[k]
+            break
+    name = entity_id
+    keys: list[str] = []
+    if id_block:
+        name = id_block.get("全名") or id_block.get("名称") or entity_id
+        for field in ("全名", "名称", "罗马音"):
+            val = id_block.get(field)
+            if isinstance(val, str) and val.strip():
+                keys.append(val.strip())
+        aliases = id_block.get("别名")
+        if isinstance(aliases, list):
+            for a in aliases:
+                if isinstance(a, str) and a.strip() and a.strip() not in keys:
+                    keys.append(a.strip())
+    for ek in extra_keys or []:
+        if ek.strip() and ek.strip() not in keys:
+            keys.append(ek.strip())
+    if not keys:
+        keys = [name]
+    is_constant = domain == "mechanics" or (domain == "events" and id_block and id_block.get("详细度层级") == "macro")
+    return name, keys, bool(is_constant)
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    pdir = Path(args.project).resolve()
+    cfg = load_project_config(pdir)
+    work_name = cfg.get("name") or pdir.name
+    bcfg = load_yaml(pdir / "branches" / f"{args.branch}.yaml") or {}
+    ph_vals, ph_aliases = load_placeholders(pdir, bcfg, parse_set_overrides(getattr(args, "set", None)))
+
+    out_dir = Path(args.out).resolve() if args.out else (DERIVED_ROOT / work_name / "stagedog" / args.branch)
+    entries_dir = out_dir / "entries"
+    # Clean stale compiled entries before rebuilding
+    if entries_dir.is_dir():
+        for old_md in entries_dir.rglob("*.md"):
+            old_md.unlink()
+    entries_dir.mkdir(parents=True, exist_ok=True)
+
+    stack = resolve_branch_stack(pdir, args.branch, args.stage, strict=True)
+    roots = list(dict.fromkeys(r for r, _ in stack))
+    entities = collect_entities(roots)
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    order = 10
+    built_count = 0
+    for domain, eid in entities:
+        raw_data, _ = resolve_entity(pdir, domain, eid, args.branch, args.stage)
+        if not raw_data:
+            continue
+        id_keys_raw = _referenced_placeholder_keys(
+            {k: raw_data.get(k) for k in ("角色标识", "地点标识", "事件标识", "关系标识", "机制标识") if k in raw_data}
+        )
+        data = render_placeholders(raw_data, ph_vals)
+
+        rel_entry = Path("entries") / domain / f"{eid}.md"
+        abs_entry = out_dir / rel_entry
+        abs_entry.parent.mkdir(parents=True, exist_ok=True)
+        abs_entry.write_text("```yaml\n" + dump_yaml(data) + "```\n", encoding="utf-8", newline="\n")
+
+        extra_kw: list[str] = []
+        for pk in sorted(id_keys_raw):
+            if pk in ph_vals and ph_vals[pk]:
+                extra_kw.append(ph_vals[pk])
+            extra_kw.extend(ph_aliases.get(pk, []))
+        disp_name, keys, is_const = extract_keywords(domain, eid, data, extra_keys=extra_kw)
+        strategy: dict[str, Any] = {"类型": "蓝灯"} if is_const else {"类型": "绿灯", "关键字": keys, "扫描深度": 2}
+        grouped.setdefault(domain, []).append({
+            "名称": disp_name,
+            "启用": True,
+            "激活策略": strategy,
+            "插入位置": {"类型": "指定深度", "角色": "系统", "深度": 4 if domain == "events" else 0, "顺序": order},
+            "激活概率": 100,
+            "文件": rel_entry.as_posix(),
+        })
+        order += 5
+        built_count += 1
+
+    index_doc = {
+        "条目": [{"文件夹": dom, "条目": items} for dom, items in grouped.items()]
+    }
+    header = "# yaml-language-server: $schema=https://testingcf.jsdelivr.net/gh/StageDog/tavern_sync/dist/schema/worldbook.zh.json\n"
+    (out_dir / "index.yaml").write_text(header + dump_yaml(index_doc), encoding="utf-8", newline="\n")
+
+    sync_header = "# yaml-language-server: $schema=https://testingcf.jsdelivr.net/gh/StageDog/tavern_sync/dist/schema/settings.zh.json\n"
+    sync_cfg = {
+        "user名称": "<user>",
+        "配置": {
+            f"{work_name}-{args.branch}": {
+                "类型": "世界书",
+                "酒馆中的名称": f"{work_name}-{args.branch}",
+                "本地文件路径": "index",
+                "导出文件路径": f"export/{work_name}-{args.branch}",
+            }
+        },
+    }
+    (out_dir / "tavern_sync.yaml").write_text(sync_header + dump_yaml(sync_cfg), encoding="utf-8", newline="\n")
+    print(f"Built StageDog bundle ({built_count} entries) -> {out_dir}")
+    return 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    """Build StageDog bundle then invoke StageDog tavern_sync.mjs bundle if installed."""
+    pdir = Path(args.project).resolve()
+    cfg = load_project_config(pdir)
+    work_name = cfg.get("name") or pdir.name
+    bundle_dir = Path(args.out).resolve() if args.out else (DERIVED_ROOT / work_name / "stagedog" / args.branch)
+    rc = cmd_build(argparse.Namespace(
+        project=str(pdir),
+        branch=args.branch,
+        stage=args.stage,
+        out=str(bundle_dir),
+        set=args.set,
+    ))
+    if rc != 0:
+        return rc
+
+    tavern_sync_mjs = args.tavern_sync or os.environ.get("TAVERN_SYNC_MJS")
+    if not tavern_sync_mjs:
+        print(
+            "[INFO] StageDog index.yaml & tavern_sync.yaml are ready. "
+            "Set TAVERN_SYNC_MJS=/path/to/tavern_sync.mjs or pass --tavern-sync to bundle JSON/PNG.",
+            file=sys.stderr,
+        )
+        return 0
+    ts_path = Path(tavern_sync_mjs).resolve()
+    if not ts_path.is_file():
+        print(f"[FAIL] tavern_sync.mjs not found: {ts_path}", file=sys.stderr)
+        return 1
+    target_name = f"{work_name}-{args.branch}"
+    return subprocess.run(["node", str(ts_path), "bundle", target_name], cwd=str(bundle_dir)).returncode
+
+
+def cmd_export_md(args: argparse.Namespace) -> int:
+    if args.worldbook_file:
+        wb_path = Path(args.worldbook_file).resolve()
+        if not wb_path.is_file():
+            print(f"Worldbook file not found: {wb_path}", file=sys.stderr)
+            return 1
+        md_text = wb_path.read_text(encoding="utf-8")
+        stats = {"worldbook_file": 1}
+        default_out = wb_path.with_name(wb_path.stem + "-bundled.md")
+        nsfw_text = None
+    else:
+        if not args.project:
+            print("Either <project> or --worldbook-file is required", file=sys.stderr)
+            return 1
+        pdir = Path(args.project).resolve()
+        cfg = load_project_config(pdir)
+        work_name = cfg.get("name") or pdir.name
+        bundle_dir = Path(args.bundle).resolve() if args.bundle else (DERIVED_ROOT / work_name / "stagedog" / args.branch)
+        if args.rebuild or args.set or not (bundle_dir / "index.yaml").is_file():
+            rc = cmd_build(argparse.Namespace(
+                project=str(pdir),
+                branch=args.branch,
+                stage=args.stage,
+                out=str(bundle_dir),
+                set=args.set,
+            ))
+            if rc != 0:
+                return rc
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()] if args.domains else None
+        title = args.title if args.title is not None else f"{work_name}（{args.branch}）世界书设定总集"
+        md_text, nsfw_text, stats = export_stagedog_bundle_to_md(bundle_dir, title=title, domains=domains, profile=args.profile)
+        default_out = bundle_dir / ("export-compact-20k.md" if args.profile == "compact-20k" else "export-readable.md")
+
+    # Export-time SFW/NSFW isolation guard: Part 1 must never contain NSFW control-plane or isolated keys
+    for leak_kw in ("专项控制面挂载", "nsfw_only", "mnp-control-plane", "亲密图谱", "私下暗涌"):
+        if leak_kw in md_text:
+            print(f"[FAIL] Export SFW isolation violated: found '{leak_kw}' in Part 1 SFW body", file=sys.stderr)
+            return 1
+
+    if args.preset:
+        preset_path = Path(args.preset).resolve()
+        if not preset_path.is_file():
+            print(f"Preset file not found: {preset_path}", file=sys.stderr)
+            return 1
+        preset_text = preset_path.read_text(encoding="utf-8")
+        md_text = splice_worldbook_and_preset(md_text, preset_text, nsfw_appendix_md=nsfw_text)
+    elif nsfw_text:
+        md_text = md_text.strip() + "\n\n# 【第二部分：独立 NSFW 专项控制面与角色挂载（与 SFW 物理隔离）】\n\n" + nsfw_text.strip() + "\n"
+
+    out_path = Path(args.out).resolve() if args.out else default_out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(md_text, encoding="utf-8", newline="\n")
+    summary = ", ".join(f"{k}={v}" for k, v in stats.items())
+    print(f"Exported readable Markdown ({len(md_text)} chars; {summary}) -> {out_path}")
+    return 0
+
+
+def render_entities_and_branches_doc(pdir: Path) -> str:
+    cfg = load_project_config(pdir)
+    name = cfg.get("name") or pdir.name
+    lines = [
+        f"# {name} 实体与分支总表（自动生成）",
+        "",
+        "> 本文件由 `tavern-cli docs-gen` 直接从 `project.yaml`、`entities/`、`branches/` 自动生成，请勿手改。",
+        "",
+    ]
+    placeholders = cfg.get("placeholders") or {}
+    if isinstance(placeholders, dict) and placeholders:
+        lines.extend([
+            "## 可配置名字占位符",
+            "",
+            "| 占位符 | 默认值 | 默认触发别名 |",
+            "| :--- | :--- | :--- |",
+        ])
+        for pk, spec in placeholders.items():
+            if isinstance(spec, dict):
+                dv = spec.get("default", "")
+                als = "、".join(str(a) for a in (spec.get("aliases") or []))
+            else:
+                dv, als = str(spec), ""
+            lines.append(f"| `{{{{{pk}}}}}` | {dv} | {als} |")
+        lines.append("")
+
+    ent_root = pdir / "entities"
+    lines.extend(["## 实体矩阵清单", "", "| 域 | 实体 ID | `base.yaml` | `layers/` | `stages/` | `branches/` |", "| :--- | :--- | :---: | :--- | :--- | :--- |"])
+    if ent_root.is_dir():
+        for dom_dir in sorted(d for d in ent_root.iterdir() if d.is_dir()):
+            for eid_dir in sorted(e for e in dom_dir.iterdir() if e.is_dir()):
+                has_base = "有" if (eid_dir / "base.yaml").is_file() else "无"
+                layers = ", ".join(sorted(p.stem for p in (eid_dir / "layers").glob("*.yaml"))) if (eid_dir / "layers").is_dir() else "-"
+                stages = ", ".join(sorted(p.stem for p in (eid_dir / "stages").glob("*.yaml"))) if (eid_dir / "stages").is_dir() else "-"
+                branches = ", ".join(sorted(p.stem for p in (eid_dir / "branches").glob("*.yaml"))) if (eid_dir / "branches").is_dir() else "-"
+                lines.append(f"| `{dom_dir.name}` | `{eid_dir.name}` | {has_base} | {layers or '-'} | {stages or '-'} | {branches or '-'} |")
+    lines.append("")
+
+    bdir = pdir / "branches"
+    lines.extend(["## 分支叠层清单", "", "| 分支 | 说明 | `stack` 叠加顺序 |", "| :--- | :--- | :--- |"])
+    if bdir.is_dir():
+        for bf in sorted(bdir.glob("*.yaml")):
+            bdata = load_yaml(bf) or {}
+            desc = str(bdata.get("description", "")).replace("|", "\\|")
+            stack_str = " → ".join(f"`{s}`" for s in (bdata.get("stack") or []))
+            lines.append(f"| `{bf.stem}` | {desc} | {stack_str} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def cmd_docs_gen(args: argparse.Namespace) -> int:
+    pdir = Path(args.project).resolve()
+    out_path = Path(args.out).resolve() if args.out else (pdir / "docs" / "entities_and_branches.md")
+    rendered = render_entities_and_branches_doc(pdir)
+    if args.check:
+        if not out_path.is_file() or out_path.read_text(encoding="utf-8") != rendered:
+            print(f"[FAIL] Docs drift detected: {out_path} is out of date. Run `tavern-cli docs-gen {args.project}`.", file=sys.stderr)
+            return 1
+        print(f"[PASS] docs-gen --check: {out_path} is in sync")
+        return 0
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(rendered, encoding="utf-8", newline="\n")
+    print(f"Generated {out_path}")
+    return 0
+
+
+def _scan_forbidden_st_params(obj: Any, path_prefix: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k)
+            full = f"{path_prefix}.{ks}" if path_prefix else ks
+            if ks in FORBIDDEN_ST_KEYS:
+                hits.append(f"forbidden SillyTavern key '{full}'")
+            hits.extend(_scan_forbidden_st_params(v, full))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_scan_forbidden_st_params(item, f"{path_prefix}[{idx}]"))
+    elif isinstance(obj, str):
+        m = FORBIDDEN_ST_INLINE_RE.search(obj)
+        if m:
+            hits.append(f"forbidden SillyTavern runtime param '{m.group(0)}' at {path_prefix}")
+    return hits
+
+
+def _scan_macros_and_hygiene(
+    obj: Any,
+    allowed_macros: set[str],
+    forbidden_names: list[str],
+    path_prefix: str = "",
+    *,
+    in_list: bool = False,
+) -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k)
+            full = f"{path_prefix}.{ks}" if path_prefix else ks
+            for fn in forbidden_names:
+                if fn and fn in ks:
+                    hits.append(f"forbidden hardcoded name '{fn}' in key '{full}'")
+            hits.extend(_scan_macros_and_hygiene(v, allowed_macros, forbidden_names, full, in_list=False))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_scan_macros_and_hygiene(item, allowed_macros, forbidden_names, f"{path_prefix}[{idx}]", in_list=True))
+    elif isinstance(obj, str):
+        if DUP_MACRO_RE.search(obj):
+            hits.append(f"duplicate macro at {path_prefix}")
+        if obj.count("{{") != obj.count("}}"):
+            hits.append(f"unbalanced '{{{{' / '}}}}' macro at {path_prefix}")
+        for m in MACRO_RE.finditer(obj):
+            name = m.group(1).strip()
+            if name not in allowed_macros:
+                hits.append(f"undeclared macro '{{{{{name}}}}}' at {path_prefix}")
+        for fn in forbidden_names:
+            if fn and fn in obj:
+                hits.append(f"forbidden hardcoded name '{fn}' at {path_prefix}")
+        if in_list and len(obj) < 80 and BAD_LIST_CONCAT_RE.search(obj):
+            hits.append(f"suspicious YAML list item concatenation at {path_prefix}: {obj!r}")
+    return hits
+
+
+def _is_nsfw_entity(data: dict[str, Any]) -> bool:
+    for id_key in ("机制标识", "角色标识", "事件标识", "关系标识", "地点标识"):
+        blk = data.get(id_key)
+        if isinstance(blk, dict) and blk.get("作用域") == "nsfw_only":
+            return True
+    return False
+
+
+def check_global_schemas() -> list[str]:
+    errors: list[str] = []
+    for sf in sorted(DEFAULT_SCHEMAS.glob("*.yaml")):
+        data = load_yaml(sf)
+        if not isinstance(data, dict):
+            errors.append(f"[_framework/schemas/{sf.name}] Schema root must be a mapping")
+            continue
+        ck = find_compound_keys(data)
+        if ck:
+            errors.append(f"[_framework/schemas/{sf.name}] Compound keys with 与/和/及/或 forbidden: {ck}")
+    return errors
+
+
+def check_single_project(pdir: Path) -> tuple[list[str], dict[str, int]]:
+    """Run full 15-gate StageDog SSOT validation on a single project directory."""
+    errors: list[str] = []
+    stats = {"entities": 0, "yamls": 0, "branches": 0}
+    rel_proj = str(pdir.relative_to(PROJECT_TAVERN)) if PROJECT_TAVERN in pdir.parents else pdir.name
+    cfg = load_project_config(pdir)
+    declared_placeholders = cfg.get("placeholders") or {}
+    allowed_macros = set(BUILTIN_RUNTIME_MACROS) | (set(declared_placeholders.keys()) if isinstance(declared_placeholders, dict) else set())
+    forbidden_names = [str(x) for x in (cfg.get("forbidden_names") or []) if str(x).strip()]
+    strict_naming = cfg.get("naming_style") == "strict_underscore"
+    parent_prefixes = {str(x) for x in (cfg.get("layer_parent_prefixes") or ["nsfw", "sfw", "au"])}
+    stage_parent_re = re.compile(r"^(?:y[1-9]\d*|s[1-9]\d*|uni|ep\d+)-[a-z0-9_]+$")
+
+    # Gate 1: Zero symlinks
+    symlinks = [p for p in pdir.rglob("*") if p.is_symlink()]
+    if symlinks:
+        errors.append(f"[{rel_proj}] Symlinks found: {[str(s.relative_to(pdir)) for s in symlinks[:5]]}")
+
+    # Gate 2: originals/ read-only (excluding template README.md)
+    orig = pdir / "originals"
+    if orig.is_dir():
+        writable = [
+            p for p in orig.rglob("*")
+            if p.is_file() and p.name != "README.md" and os.access(p, os.W_OK)
+        ]
+        if writable:
+            errors.append(
+                f"[{rel_proj}] Writable files in originals/: {[str(w.relative_to(pdir)) for w in writable[:5]]}"
+            )
+
+    # Gate 3: Stray files in SSOT entries/ (only README.md allowed)
+    entries_dir = pdir / "entries"
+    if entries_dir.is_dir():
+        stray_entries = [
+            p for p in entries_dir.rglob("*")
+            if p.is_file() and p.name != "README.md"
+        ]
+        if stray_entries:
+            errors.append(
+                f"[{rel_proj}] Stray handwritten files in SSOT entries/ (must be YAML in entities/): "
+                f"{[str(s.relative_to(pdir)) for s in stray_entries[:10]]}"
+            )
+
+    # Gate 3b: Local schemas/*.yaml atomic key check
+    local_schemas = pdir / "schemas"
+    if local_schemas.is_dir():
+        for sf in sorted(local_schemas.glob("*.yaml")):
+            sdata = load_yaml(sf)
+            if isinstance(sdata, dict):
+                ck = find_compound_keys(sdata)
+                if ck:
+                    errors.append(f"[{rel_proj}] schemas/{sf.name} compound keys forbidden (与/和/及/或): {ck}")
+
+    # Gate 4..14: entities/ checks
+    ent_root = pdir / "entities"
+    if ent_root.is_dir():
+        non_yamls = [p for p in ent_root.rglob("*") if p.is_file() and p.suffix != ".yaml"]
+        if non_yamls:
+            errors.append(
+                f"[{rel_proj}] Non-YAML files forbidden in entities/: "
+                f"{[str(s.relative_to(pdir)) for s in non_yamls[:10]]}"
+            )
+
+        for dom_dir in sorted(ent_root.iterdir()):
+            if not dom_dir.is_dir():
+                continue
+            dom = dom_dir.name
+            schema = get_schema_for_domain(pdir, dom)
+            if dom not in STANDARD_DOMAINS and schema is None:
+                errors.append(f"[{rel_proj}] Unknown entity domain '{dom}' (no schema found)")
+                continue
+
+            for eid_dir in sorted(dom_dir.iterdir()):
+                if not eid_dir.is_dir():
+                    continue
+                if strict_naming and "-" in eid_dir.name:
+                    parent = eid_dir.name.rsplit("-", 1)[0]
+                    if not (dom_dir / parent).is_dir():
+                        errors.append(
+                            f"[{rel_proj}] Naming violation in entities/{dom}/{eid_dir.name}: "
+                            f"'-' is reserved for parent-child (parent '{parent}' not found); use '_' for compound names"
+                        )
+                yaml_files = sorted(eid_dir.rglob("*.yaml"))
+                if not yaml_files:
+                    errors.append(f"[{rel_proj}] Empty entity directory (no .yaml): {eid_dir.relative_to(pdir)}")
+                    continue
+
+                for yf in yaml_files:
+                    stats["yamls"] += 1
+                    rel_y = str(yf.relative_to(pdir))
+                    is_base = (yf == eid_dir / "base.yaml")
+                    is_nsfw_file = ("nsfw" in yf.stem.lower())
+                    try:
+                        ydata = load_yaml(yf)
+                    except Exception as exc:
+                        errors.append(f"[{rel_proj}] Invalid YAML syntax in {rel_y}: {exc}")
+                        continue
+                    if not isinstance(ydata, dict):
+                        errors.append(f"[{rel_proj}] YAML root must be a mapping in {rel_y}")
+                        continue
+
+                    # Gate 16: Strict underscore naming for non-parent-child YAML filenames
+                    if strict_naming and "-" in yf.stem and not is_base:
+                        parent_dir_name = yf.parent.name
+                        stem_parent = yf.stem.rsplit("-", 1)[0]
+                        if parent_dir_name == "layers":
+                            ok_hier = stem_parent in parent_prefixes or (yf.parent / f"{stem_parent}.yaml").is_file()
+                        elif parent_dir_name == "stages":
+                            ok_hier = bool(stage_parent_re.match(yf.stem)) or (yf.parent / f"{stem_parent}.yaml").is_file()
+                        elif parent_dir_name == "branches":
+                            ok_hier = (pdir / "branches" / f"{stem_parent}.yaml").is_file()
+                        else:
+                            ok_hier = False
+                        if not ok_hier:
+                            errors.append(
+                                f"[{rel_proj}] Naming violation in {rel_y}: "
+                                f"'-' is reserved for parent-child (use '_' for compound names)"
+                            )
+
+                    # Gate 7: Forbidden SillyTavern runtime trigger params
+                    st_hits = _scan_forbidden_st_params(ydata)
+                    if st_hits:
+                        errors.append(f"[{rel_proj}] {rel_y}: {st_hits[:4]}")
+
+                    # Gate 11: Atomic YAML keys (zero 与/和/及/或 in keys)
+                    ck = find_compound_keys(ydata)
+                    if ck:
+                        errors.append(f"[{rel_proj}] {rel_y}: compound keys with 与/和/及/或 forbidden: {ck[:6]}")
+
+                    # Gate 13+14+15: Macro hygiene, forbidden hardcoded OC names, YAML list concat
+                    # Skip prose scanning on explicitly isolated nsfw layer files to avoid leaking body text
+                    if not is_nsfw_file:
+                        hyg = _scan_macros_and_hygiene(ydata, allowed_macros, forbidden_names)
+                        if hyg:
+                            errors.append(f"[{rel_proj}] {rel_y}: {hyg[:4]}")
+
+                    is_nsfw_layer = is_nsfw_file or _is_nsfw_entity(ydata)
+                    if is_base:
+                        stats["entities"] += 1
+                        if schema:
+                            missing = check_schema_dict(schema, ydata)
+                            if missing:
+                                errors.append(f"[{rel_proj}] {rel_y} missing schema keys: {missing[:6]}")
+                            extras = find_extra_keys(schema, ydata)
+                            if extras:
+                                errors.append(f"[{rel_proj}] {rel_y} extra undeclared keys: {extras[:6]}")
+                        if not _is_nsfw_entity(ydata):
+                            leaked_keys = sorted(set(ydata.keys()) & NSFW_CHAR_KEYS)
+                            if leaked_keys:
+                                errors.append(f"[{rel_proj}] SFW base {rel_y} contains NSFW keys: {leaked_keys}")
+                    else:
+                        if not ydata:
+                            errors.append(f"[{rel_proj}] Sparse layer {rel_y} is empty")
+                        if not is_nsfw_layer:
+                            leaked_keys = sorted(set(ydata.keys()) & NSFW_CHAR_KEYS)
+                            if leaked_keys:
+                                errors.append(f"[{rel_proj}] Non-NSFW layer {rel_y} contains NSFW keys: {leaked_keys}")
+
+    # Gate 8 + 9: branches/ manifest validity, external_roots, non-empty stack hits, SFW isolation
+    bdir = pdir / "branches"
+    if bdir.is_dir():
+        branch_stems = {bf.stem for bf in bdir.glob("*.yaml")}
+        for bf in sorted(bdir.glob("*.yaml")):
+            stats["branches"] += 1
+            branch_name = bf.stem
+            if strict_naming and "-" in branch_name:
+                parent_br = branch_name.rsplit("-", 1)[0]
+                if parent_br not in branch_stems:
+                    errors.append(
+                        f"[{rel_proj}] Naming violation in branches/{bf.name}: "
+                        f"'-' is reserved for parent-child (parent branch '{parent_br}.yaml' not found); use '_'"
+                    )
+            try:
+                bdata = load_yaml(bf)
+            except Exception as exc:
+                errors.append(f"[{rel_proj}] Invalid branch YAML {bf.name}: {exc}")
+                continue
+            if not isinstance(bdata, dict) or not bdata.get("stack"):
+                errors.append(f"[{rel_proj}] Invalid branch manifest (missing stack): {bf.name}")
+                continue
+
+            ext_roots = bdata.get("external_roots") or {}
+            if not isinstance(ext_roots, dict):
+                errors.append(f"[{rel_proj}] {bf.name}: external_roots must be a mapping")
+                continue
+            for prefix, rel in ext_roots.items():
+                ext_dir = (pdir / str(rel)).resolve()
+                if not (ext_dir / "entities").is_dir():
+                    errors.append(
+                        f"[{rel_proj}] {bf.name}: external_roots.{prefix} ('{rel}' -> {ext_dir}) missing entities/ dir"
+                    )
+
+            try:
+                stack = resolve_branch_stack(pdir, branch_name, strict=True)
+            except SystemExit as exc:
+                errors.append(f"[{rel_proj}] {bf.name}: {exc}")
+                continue
+
+            for root_dir, layer_key in stack:
+                matches = list((root_dir / "entities").glob(f"*/*/{layer_key}.yaml")) if (root_dir / "entities").is_dir() else []
+                if not matches:
+                    errors.append(
+                        f"[{rel_proj}] {bf.name}: stack layer '{layer_key}' under {root_dir} matched 0 YAML files"
+                    )
+
+            if "nsfw" not in branch_name.lower():
+                roots = list(dict.fromkeys(r for r, _ in stack))
+                for dom, eid in collect_entities(roots):
+                    merged, _ = resolve_entity(pdir, dom, eid, branch_name)
+                    if not merged:
+                        continue
+                    if _is_nsfw_entity(merged):
+                        errors.append(
+                            f"[{rel_proj}] SFW branch '{branch_name}' leaked nsfw_only entity {dom}/{eid}"
+                        )
+                    leaked = sorted(set(merged.keys()) & NSFW_CHAR_KEYS)
+                    if leaked:
+                        errors.append(
+                            f"[{rel_proj}] SFW branch '{branch_name}' leaked NSFW keys {leaked} in {dom}/{eid}"
+                        )
+
+    return errors, stats
+
+
+def discover_all_projects() -> list[Path]:
+    """Discover all StageDog project/framework roots under PROJECT_TAVERN."""
+    candidates: set[Path] = set()
+    for marker in ("entities", "entries", "branches"):
+        for p in PROJECT_TAVERN.rglob(marker):
+            if not p.is_dir():
+                continue
+            rel_parts = p.relative_to(PROJECT_TAVERN).parts
+            if any(part.startswith(".") or part in {"_framework", "Presets", "Reports"} for part in rel_parts):
+                continue
+            if "entities" in rel_parts and p.name == "branches":
+                continue
+            candidates.add(p.parent)
+    return sorted(candidates)
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    all_errors: list[str] = check_global_schemas()
+    if args.all:
+        targets = discover_all_projects()
+    else:
+        if not args.project:
+            print("Provide <project> or --all", file=sys.stderr)
+            return 1
+        targets = [Path(args.project).resolve()]
+
+    tot_ent = tot_yaml = tot_br = 0
+    for t in targets:
+        errs, st = check_single_project(t)
+        all_errors.extend(errs)
+        tot_ent += st["entities"]
+        tot_yaml += st["yamls"]
+        tot_br += st["branches"]
+
+    if all_errors:
+        for e in all_errors:
+            print(f"[FAIL] {e}", file=sys.stderr)
+        print(f"[FAIL] check failed with {len(all_errors)} error(s) across {len(targets)} project(s)", file=sys.stderr)
+        return 1
+
+    names = ", ".join(str(t.relative_to(PROJECT_TAVERN)) if PROJECT_TAVERN in t.parents else t.name for t in targets)
+    print(
+        f"[PASS] check ({len(targets)} project(s): {names}): "
+        f"{tot_ent} entities, {tot_yaml} YAMLs, {tot_br} branches valid; "
+        f"0 compound keys, 0 extra base keys, 0 forbidden names, 0 macro errors, "
+        f"0 stray md/non-yaml, 0 ST runtime params, 0 SFW/NSFW leaks, 0 symlinks"
+    )
+    return 0
+
+
+def build_drive_whitelist(out_file: Path) -> int:
+    files: set[str] = set()
+    for top in ("AGENTS.md", "INDEX.md", "HANDOFF.md", "justfile"):
+        if (PROJECT_TAVERN / top).is_file():
+            files.add(top)
+    for d in ("presets", "reports", "shared", "schemas", "templates", "docs"):
+        p = PROJECT_TAVERN / d
+        if p.is_dir():
+            for f in p.rglob("*"):
+                if f.is_file() and "__pycache__" not in f.parts and not f.name.endswith(".pyc"):
+                    files.add(f.relative_to(PROJECT_TAVERN).as_posix())
+
+    skip_dirs = {".runtime", ".claude", ".agents", ".opencode", ".obsidian", ".history", ".github", "build", "dist", "__pycache__"}
+    for repo_dir in sorted(p.parent for p in PROJECT_TAVERN.rglob(".git") if p.is_dir()):
+        repo_rel = repo_dir.relative_to(PROJECT_TAVERN).as_posix()
+        repo = repo_dir
+        if True:
+            out = subprocess.check_output(
+                ["git", "-C", str(repo), "ls-files", "-co", "--exclude-standard"],
+                text=True,
+            )
+            for line in out.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = set(line.split("/"))
+                if parts & skip_dirs:
+                    continue
+                if line.endswith(("opencode.jsonc", ".sqlite3", ".pyc")):
+                    continue
+                if (repo / line).is_file():
+                    files.add(f"{repo_rel}/{line}")
+
+    out_file.write_text("\n".join(sorted(files)) + "\n", encoding="utf-8", newline="\n")
+    print(f"Whitelist generated: {len(files)} files -> {out_file}")
+    return len(files)
+
+
+def cmd_drive(args: argparse.Namespace) -> int:
+    wl = Path("/tmp/project-tavern-drive-files.txt")
+    if args.action == "whitelist":
+        build_drive_whitelist(wl)
+        return 0
+    if args.action in ("diff", "push", "pull") and not DRIVE_REMOTE:
+        print("[FAIL] Set TAVERN_DRIVE_REMOTE (e.g. gd:MyTavern) before drive sync.", file=sys.stderr)
+        return 1
+    if args.action == "diff":
+        build_drive_whitelist(wl)
+        return subprocess.run(
+            ["rclone", "check", str(PROJECT_TAVERN), DRIVE_REMOTE, "--files-from", str(wl), "--drive-skip-gdocs", "--fast-list", "--one-way"],
+        ).returncode
+    if args.action == "push":
+        if not getattr(args, "skip_check", False):
+            rc = cmd_check(argparse.Namespace(project=None, all=True))
+            if rc != 0:
+                print("[BLOCKED] drive-push aborted because `tavern-cli check --all` failed.", file=sys.stderr)
+                return rc
+        build_drive_whitelist(wl)
+        return subprocess.run(
+            ["rclone", "copy", str(PROJECT_TAVERN), DRIVE_REMOTE, "--files-from", str(wl), "--drive-skip-gdocs", "--fast-list", "--transfers", "64", "--checkers", "64", "--drive-chunk-size", "64M", "--drive-upload-cutoff", "64M", "--buffer-size", "64M", "--stats-one-line", "-v"],
+        ).returncode
+    if args.action == "pull":
+        return subprocess.run(
+            ["rclone", "copy", DRIVE_REMOTE, str(PROJECT_TAVERN), "--drive-skip-gdocs", "--fast-list", "--exclude", "Releases/**", "--transfers", "64", "--checkers", "64", "--drive-chunk-size", "64M", "--drive-upload-cutoff", "64M", "--buffer-size", "64M", "--stats-one-line", "-v"],
+        ).returncode
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="tavern-cli", description="Unified pluggable StageDog-overlay CLI for Project-Tavern")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_sync = sub.add_parser("sync-schema", help="Non-destructively propagate missing schema fields to all base.yaml")
+    p_sync.add_argument("project", help="Project directory")
+    p_sync.add_argument("--domain", default=None)
+    p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.set_defaults(func=cmd_sync_schema)
+
+    p_prev = sub.add_parser("preview", help="Preview merged entity for a given branch & stage")
+    p_prev.add_argument("project")
+    p_prev.add_argument("entity", help="<domain>/<entity_id>")
+    p_prev.add_argument("--branch", default="main")
+    p_prev.add_argument("--stage", default=None)
+    p_prev.add_argument("--provenance", action="store_true")
+    p_prev.add_argument("--resolve", action="store_true", help="Resolve project placeholders in preview output")
+    p_prev.add_argument("--set", action="append", default=[], help="Override placeholder key=value (repeatable)")
+    p_prev.set_defaults(func=cmd_preview)
+
+    p_build = sub.add_parser("build", help="Compile entity matrix into StageDog native bundle under Derived/")
+    p_build.add_argument("project")
+    p_build.add_argument("--branch", default="main")
+    p_build.add_argument("--stage", default=None)
+    p_build.add_argument("--out", default=None)
+    p_build.add_argument("--set", action="append", default=[], help="Override placeholder key=value (repeatable)")
+    p_build.set_defaults(func=cmd_build)
+
+    p_bun = sub.add_parser("bundle", help="Compile StageDog bundle and invoke tavern_sync.mjs bundle if provided")
+    p_bun.add_argument("project")
+    p_bun.add_argument("--branch", default="main")
+    p_bun.add_argument("--stage", default=None)
+    p_bun.add_argument("--out", default=None)
+    p_bun.add_argument("--tavern-sync", default=None, help="Path to StageDog tavern_sync.mjs")
+    p_bun.add_argument("--set", action="append", default=[], help="Override placeholder key=value (repeatable)")
+    p_bun.set_defaults(func=cmd_bundle)
+
+    p_exp = sub.add_parser("export-md", help="Export human-readable Markdown from native StageDog bundle")
+    p_exp.add_argument("project", nargs="?", default=None)
+    p_exp.add_argument("--branch", default="main")
+    p_exp.add_argument("--stage", default=None)
+    p_exp.add_argument("--bundle", default=None)
+    p_exp.add_argument("--rebuild", action="store_true")
+    p_exp.add_argument("--domains", default=None)
+    p_exp.add_argument("--title", default=None)
+    p_exp.add_argument("--worldbook-file", default=None)
+    p_exp.add_argument("--profile", choices=["full", "compact-20k"], default="full")
+    p_exp.add_argument("--preset", default=None)
+    p_exp.add_argument("--out", default=None)
+    p_exp.add_argument("--set", action="append", default=[], help="Override placeholder key=value (repeatable)")
+    p_exp.set_defaults(func=cmd_export_md)
+
+    p_docs = sub.add_parser("docs-gen", help="Generate docs/entities_and_branches.md from YAML SSOT")
+    p_docs.add_argument("project")
+    p_docs.add_argument("--out", default=None)
+    p_docs.add_argument("--check", action="store_true")
+    p_docs.set_defaults(func=cmd_docs_gen)
+
+    p_chk = sub.add_parser("check", help="Validate StageDog SSOT (atomic keys, strict schema, macros, forbidden names, isolation)")
+    p_chk.add_argument("project", nargs="?", default=None)
+    p_chk.add_argument("--all", action="store_true")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_drv = sub.add_parser("drive", help="Manual full-speed Drive whitelist sync (push runs check --all first)")
+    p_drv.add_argument("action", choices=["whitelist", "diff", "push", "pull"])
+    p_drv.add_argument("--skip-check", action="store_true")
+    p_drv.set_defaults(func=cmd_drive)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

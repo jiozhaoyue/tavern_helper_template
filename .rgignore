@@ -1,0 +1,4 @@
+# Default search exclusion for SFW sessions (Git tracking unaffected)
+nsfw.yaml
+*nsfw*.yaml
+**/nsfw/**

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tavern-matrix"
+version = "0.1.0"
+description = "StageDog-overlay Entity-Centric Matrix governance CLI for SillyTavern cards and worldbooks"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = ["PyYAML>=6.0"]
+
+[project.scripts]
+tavern-cli = "tavern_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tavern_cli*"]

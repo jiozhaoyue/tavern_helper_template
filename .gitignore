@@ -11,3 +11,9 @@ pnpm-debug.log*
 
 auto-imports.d.ts
 components.d.ts
+
+# Python overlay
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
