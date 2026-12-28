@@ -228,15 +228,19 @@ def sync_all(
             stale_list_file = ws.derived_root / "_workspace" / f"stale_drive_{day}.txt"
             stale_list_file.parent.mkdir(parents=True, exist_ok=True)
             stale_list_file.write_text("\n".join(stale) + "\n", encoding="utf-8", newline="\n")
+            trash_dst = f"{ws.drive_remote}/_trash/{day}"
+            subprocess.run(["rclone", "mkdir", trash_dst], check=True)
             rc_mv = subprocess.run([
-                "rclone", "move", ws.drive_remote, f"{ws.drive_remote}/_trash/{day}",
+                "rclone", "move", ws.drive_remote, trash_dst,
                 "--files-from", str(stale_list_file),
-                "--drive-skip-gdocs", "--fast-list",
+                "--drive-skip-gdocs", "--drive-server-side-across-configs",
                 "--transfers", "32", "--checkers", "32",
                 "--stats-one-line", "-v",
             ]).returncode
             if rc_mv != 0:
                 return rc_mv
+            # Also prune now-empty stale directories safely under managed prefixes (leave whitelist intact)
+            subprocess.run(["rclone", "rmdirs", "--leave-root", f"{ws.drive_remote}/Girls_Band_Universe/Bocchi_the_Rock"], check=False)
         print(f"[QUARANTINED] {len(stale)} stale Drive file(s) -> {ws.drive_remote}/_trash/{day}/")
 
     # 4. Final Drive verification & save common-ancestor baseline
