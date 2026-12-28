@@ -55,3 +55,30 @@ jobs:
           assert "接待员" in entry["激活策略"]["关键字"]
           print("CI verification passed!")
           PY
+      - name: Verify multi-project workspace mode (@id refs, rating filter, SFW->NSFW red-team)
+        run: |
+          TAVERN_WORKSPACE_ROOT=examples/multi_demo tavern-cli workspace list
+          TAVERN_WORKSPACE_ROOT=examples/multi_demo tavern-cli workspace graph
+          TAVERN_WORKSPACE_ROOT=examples/multi_demo tavern-cli check --all --rating sfw
+          TAVERN_WORKSPACE_ROOT=examples/multi_demo tavern-cli build sample_work --branch main --out /tmp/ws_sample
+          TAVERN_WORKSPACE_ROOT=examples/multi_demo tavern-cli bundle --all --rating sfw
+          test -f /tmp/ws_sample/entries/mechanics/shared_rules.md
+          test ! -e /tmp/ws_sample/entries/mechanics/mod_control.md
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              (root / "a/entities/mechanics/x").mkdir(parents=True)
+              (root / "b/entities/mechanics/y").mkdir(parents=True)
+              (root / "workspace.yaml").write_text(
+                  "workspace: rt\ntool_root: .\nnodes:\n"
+                  "- id: a\n  path: a\n  kind: work\n  rating: sfw\n  depends_on: [b]\n"
+                  "- id: b\n  path: b\n  kind: module\n  rating: nsfw\n",
+                  encoding="utf-8",
+              )
+              env = dict(os.environ, TAVERN_WORKSPACE_ROOT=str(root))
+              r = subprocess.run(["tavern-cli", "workspace", "graph"], env=env, capture_output=True, text=True)
+              assert r.returncode != 0 and "SFW node must not depend on NSFW node" in r.stderr, r.stderr
+              print("Red-team SFW->NSFW workspace edge blocked OK!")
+          PY

@@ -1,0 +1,4 @@
+description: 通过 @shared_core:base 跨项目继承共享底座
+stack:
+- '@shared_core:base'
+- base

@@ -1,0 +1,22 @@
+workspace: multi_demo
+tool_root: ../..
+assets_root: ./derived_assets
+derived_root: ./derived_out
+nodes:
+- id: shared_core
+  path: shared_core
+  kind: shared
+  rating: sfw
+  drive: true
+- id: sample_work
+  path: sample_work
+  kind: work
+  rating: sfw
+  depends_on:
+  - shared_core
+  drive: true
+- id: optional_mod
+  path: optional_mod
+  kind: module
+  rating: nsfw
+  drive: true
