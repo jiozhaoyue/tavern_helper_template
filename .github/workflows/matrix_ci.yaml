@@ -18,6 +18,23 @@ jobs:
         run: |
           tavern-cli check examples/minimal_demo
           tavern-cli docs-gen examples/minimal_demo --check
+      - name: Check Trellis and docs links (no broken relative links)
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          link_re = re.compile(r"\]\((\.?\.?/[^)#]+)\)")
+          checked = 0
+          for md in list(Path(".trellis").rglob("*.md")) + list(Path("docs").rglob("*.md")):
+              for m in link_re.finditer(md.read_text(encoding="utf-8")):
+                  rel = m.group(1)
+                  target = (md.parent / rel).resolve()
+                  assert target.exists(), f"Broken link in {md}: {rel} -> {target}"
+                  checked += 1
+          assert Path(".trellis/config.yaml").is_file()
+          assert Path(".trellis/spec/index.md").is_file()
+          print(f"Trellis/docs link check passed ({checked} links verified)!")
+          PY
       - name: Build SFW & NSFW branches and verify placeholder + isolation
         run: |
           tavern-cli build examples/minimal_demo --branch main --out /tmp/out_main

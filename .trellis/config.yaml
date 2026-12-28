@@ -1,0 +1,11 @@
+version: 1
+name: tavern_helper_template_matrix
+license: PolyForm-Noncommercial-1.0.0
+upstream: StageDog/tavern_helper_template
+spec_root: .trellis/spec
+guides_root: .trellis/guides
+docs_root: docs
+checks:
+  - python3 -m tavern_cli check examples/minimal_demo
+  - python3 -m tavern_cli docs-gen examples/minimal_demo --check
+sync_ignore: .github/.templatesyncignore
