@@ -113,22 +113,25 @@ def _classify_git(st: dict[str, Any]) -> str:
 
 def _list_drive_stale_files(ws: WorkspaceConfig, whitelist_file: Path, prefixes: tuple[str, ...]) -> list[str]:
     wl_set = {ln.strip() for ln in whitelist_file.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    pref_tuple = tuple(p.rstrip("/") + "/" for p in prefixes)
+    res = subprocess.run(
+        [
+            "rclone", "lsf", "--files-only", "--recursive", "--fast-list",
+            "--exclude", "_trash/**", "--exclude", "Releases/**",
+            ws.drive_remote,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return []
     stale: list[str] = []
-    for pref in prefixes:
-        res = subprocess.run(
-            ["rclone", "lsf", "--files-only", "--recursive", f"{ws.drive_remote}/{pref}"],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
+    for ln in res.stdout.splitlines():
+        rel = ln.strip()
+        if not rel or not rel.startswith(pref_tuple):
             continue
-        for ln in res.stdout.splitlines():
-            rel_sub = ln.strip()
-            if not rel_sub:
-                continue
-            full_rel = f"{pref}/{rel_sub}"
-            if full_rel not in wl_set:
-                stale.append(full_rel)
+        if rel not in wl_set:
+            stale.append(rel)
     return sorted(stale)
 
 
@@ -217,14 +220,23 @@ def sync_all(
     if rc_copy != 0:
         return rc_copy
 
-    # 3. Safely quarantine stale Drive files (rclone moveto -> _trash/YYYY-MM-DD/, zero blind delete)
+    # 3. Safely quarantine stale Drive files (single high-concurrency rclone move -> _trash/YYYY-MM-DD/, zero blind delete)
     if prune_stale:
         day = dt.datetime.now().strftime("%Y-%m-%d")
         stale = _list_drive_stale_files(ws, whitelist_file, stale_prefixes)
-        for rel in stale:
-            src = f"{ws.drive_remote}/{rel}"
-            dst = f"{ws.drive_remote}/_trash/{day}/{rel}"
-            subprocess.run(["rclone", "moveto", src, dst], check=True)
+        if stale:
+            stale_list_file = ws.derived_root / "_workspace" / f"stale_drive_{day}.txt"
+            stale_list_file.parent.mkdir(parents=True, exist_ok=True)
+            stale_list_file.write_text("\n".join(stale) + "\n", encoding="utf-8", newline="\n")
+            rc_mv = subprocess.run([
+                "rclone", "move", ws.drive_remote, f"{ws.drive_remote}/_trash/{day}",
+                "--files-from", str(stale_list_file),
+                "--drive-skip-gdocs", "--fast-list",
+                "--transfers", "32", "--checkers", "32",
+                "--stats-one-line", "-v",
+            ]).returncode
+            if rc_mv != 0:
+                return rc_mv
         print(f"[QUARANTINED] {len(stale)} stale Drive file(s) -> {ws.drive_remote}/_trash/{day}/")
 
     # 4. Final Drive verification & save common-ancestor baseline
