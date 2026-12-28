@@ -14,6 +14,7 @@
 - [placeholders.md](./placeholders.md)：`{{user}}` 保留规则、可变角色名占位符、默认触发别名注入。
 - [stagedog_upstream.md](./stagedog_upstream.md)：上游同步边界、`is_force_deletion: false`、`PolyForm Noncommercial 1.0.0` 合规声明。
 - [sync_3way.md](./sync_3way.md)：GitHub、本地、Google Drive 三端职责边界与推送前置门禁。
+- [skills_harness.md](./skills_harness.md)：多 Harness 技能镜像拉取、项目级隔离分发与全宿主一致性校验。
 
 ## 配套指南与人类文档
 

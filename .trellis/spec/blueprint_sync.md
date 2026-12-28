@@ -22,3 +22,8 @@
 - `tavern-cli sync-blueprint <project>`：仅补齐缺失目录、缺失 `base.yaml` 空壳、缺失 Schema 字段、缺失层/阶段/分支清单；**绝不覆盖已有正文**。
 - `tavern-cli sync-blueprint --all`：一键把共享蓝图变更下发给全宇宙全部成员仓。
 - `tavern-cli sync-blueprint --all --check`：只读防漂移校验，任一成员缺失槽位、阶段、分支或字段直接退出非零。
+
+## 5. 可复用单仓 CI 与 `--standalone` 模式
+
+- 下游薄实例仓通过 `.github/workflows/project_ci.yaml` 调用底座仓 `.github/workflows/reusable_project_ci.yaml@main`，无需在下游仓重复维护 Python/Node 构建脚本。
+- 单仓 CI 环境中未检出兄弟外部根（如 `../_shared` 或 `@oc_node_id`），且 Git 检出默认将 `originals/` 文件重置为 `0644` 写位；因此 `reusable_project_ci.yaml` 统一以 `tavern-cli check --standalone` 与 `tavern-cli build --standalone` 执行，在不破坏全工作区严格校验的前提下，保证单仓脱离所有兄弟仓仍可独立通过校验与构建闭环。
