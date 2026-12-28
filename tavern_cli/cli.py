@@ -20,6 +20,7 @@ from .merge import (
     merge_values,
     sync_schema_dict,
 )
+from .sync import sync_all, sync_plan, sync_status
 from .workspace import (
     WorkspaceConfig,
     inspect_node_status,
@@ -1103,6 +1104,30 @@ def cmd_drive(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_sync(args: argparse.Namespace) -> int:
+    ws = load_workspace()
+    if ws is None:
+        print("[FAIL] sync requires workspace.yaml", file=sys.stderr)
+        return 1
+    wl = Path("/tmp/project-tavern-drive-files.txt")
+    build_drive_whitelist(wl)
+    stale_prefixes = tuple(
+        [*(n.path for n in ws.nodes.values() if n.drive), *ws.drive_extra_dirs]
+    )
+    if args.action == "status":
+        return sync_status(ws, wl, fetch=not args.no_fetch)
+    if args.action == "plan":
+        return sync_plan(ws, wl, stale_prefixes)
+    if args.action == "all":
+        if not args.skip_check:
+            rc = cmd_check(argparse.Namespace(project=None, all=True, kind=None, rating=None))
+            if rc != 0:
+                print("[BLOCKED] sync all aborted because `tavern-cli check --all` failed.", file=sys.stderr)
+                return rc
+        return sync_all(ws, wl, stale_prefixes, prune_stale=args.prune_stale)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="tavern-cli", description="Dual-mode StageDog-overlay CLI (single-card & multi-project workspace)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1181,6 +1206,13 @@ def main(argv: list[str] | None = None) -> int:
     p_drv.add_argument("action", choices=["whitelist", "diff", "push", "pull"])
     p_drv.add_argument("--skip-check", action="store_true")
     p_drv.set_defaults(func=cmd_drive)
+
+    p_syn = sub.add_parser("sync", help="3-way sync coordinator: Local <-> GitHub <-> Google Drive")
+    p_syn.add_argument("action", choices=["status", "plan", "all"])
+    p_syn.add_argument("--no-fetch", action="store_true")
+    p_syn.add_argument("--prune-stale", action="store_true", help="Quarantine stale Drive files to _trash/YYYY-MM-DD/")
+    p_syn.add_argument("--skip-check", action="store_true")
+    p_syn.set_defaults(func=cmd_sync)
 
     args = ap.parse_args(argv)
     return args.func(args)
