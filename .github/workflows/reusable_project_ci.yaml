@@ -58,7 +58,7 @@ jobs:
         run: pip install -e ./sd-fork
 
       - name: Run SSOT check
-        run: tavern-cli check "./project/${{ inputs.project_path }}"
+        run: tavern-cli check "./project/${{ inputs.project_path }}" --standalone
 
       - name: Check generated docs drift
         if: inputs.run_docs_check
@@ -72,7 +72,7 @@ jobs:
         run: |
           BFILE="./project/${{ inputs.project_path }}/branches/${{ inputs.branch }}.yaml"
           if [ -f "$BFILE" ]; then
-            tavern-cli build "./project/${{ inputs.project_path }}" --branch "${{ inputs.branch }}" --out "${{ runner.temp }}/stagedog_out"
+            tavern-cli build "./project/${{ inputs.project_path }}" --branch "${{ inputs.branch }}" --out "${{ runner.temp }}/stagedog_out" --standalone
           elif [ "${{ inputs.skip_if_no_branch }}" != "true" ]; then
             echo "Missing branch manifest: $BFILE" >&2
             exit 1

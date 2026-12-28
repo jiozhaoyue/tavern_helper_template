@@ -31,3 +31,7 @@
 10. 禁列表缩进串行拼接与 SillyTavern 运行时参数混入 SSOT；
 11. `external_roots` 路径与 `stack` 每一层必命中 ≥1 个真实 YAML；
 12. SFW 分支与导出正文零 `isolation.scope_value` 实体与零 `isolation.nsfw_keys` / `isolation.leak_keywords` 渗漏（全部由 `project.yaml` 配置驱动，底座零作品词硬编码）。
+
+### Standalone Single-Repo CI (`--standalone`)
+
+`tavern-cli check <project> --standalone` and `tavern-cli build <project> --branch <branch> --standalone` allow single-repo CI runners (where sibling external roots such as `../_shared` or `@node_id` are not checked out and Git checkout resets `originals/` write bits to `0644`) to validate and compile the repo's own entities and branches cleanly.

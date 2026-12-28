@@ -233,9 +233,13 @@ def resolve_branch_stack(
             if item.startswith("@") and ":" in item:
                 node_id, layer_key = item[1:].split(":", 1)
                 if ws_eff is None or node_id not in ws_eff.nodes:
+                    if not strict:
+                        continue
                     raise SystemExit(f"Workspace node '@{node_id}' not found in workspace.yaml (referenced in {bfile})")
                 ext_dir = ws_eff.nodes[node_id].project_dir(ws_eff.root)
-                if strict and not (ext_dir / "entities").is_dir():
+                if not (ext_dir / "entities").is_dir():
+                    if not strict:
+                        continue
                     raise SystemExit(f"Workspace node '@{node_id}' ({ext_dir}) missing entities/ directory in {bfile}")
                 resolved.append((ext_dir, layer_key))
             elif ":" in item:
@@ -247,7 +251,9 @@ def resolve_branch_stack(
                 else:
                     raise SystemExit(f"Unknown external root prefix '{prefix}' in {bfile}")
                 ext_dir = (project_dir / rel).resolve()
-                if strict and not (ext_dir / "entities").is_dir():
+                if not (ext_dir / "entities").is_dir():
+                    if not strict:
+                        continue
                     raise SystemExit(
                         f"External root '{prefix}' ({rel} -> {ext_dir}) missing entities/ directory in {bfile}"
                     )
@@ -283,10 +289,11 @@ def resolve_entity(
     stage: str | None = None,
     *,
     track_prov: bool = False,
+    strict: bool = True,
     ws: WorkspaceConfig | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, str]]:
     _, ws_root, _, _, _ = _ctx()
-    stack = resolve_branch_stack(project_dir, branch, stage, ws=ws)
+    stack = resolve_branch_stack(project_dir, branch, stage, strict=strict, ws=ws)
     prov: dict[str, str] = {}
     acc: Any = None
     for root_dir, layer_key in stack:
@@ -443,6 +450,8 @@ def _build_single_project(
     stage: str | None = None,
     out_override: Path | None = None,
     cli_overrides: dict[str, str] | None = None,
+    *,
+    standalone: bool = False,
 ) -> tuple[str, Path, int]:
     ws, _, _, derived_root, _ = _ctx()
     cfg = load_project_config(pdir)
@@ -457,7 +466,7 @@ def _build_single_project(
             old_md.unlink()
     entries_dir.mkdir(parents=True, exist_ok=True)
 
-    stack = resolve_branch_stack(pdir, branch, stage, strict=True, ws=ws)
+    stack = resolve_branch_stack(pdir, branch, stage, strict=not standalone, ws=ws)
     roots = list(dict.fromkeys(r for r, _ in stack))
     entities = collect_entities(roots)
 
@@ -465,7 +474,7 @@ def _build_single_project(
     order = 10
     built_count = 0
     for domain, eid in entities:
-        raw_data, _ = resolve_entity(pdir, domain, eid, branch, stage, ws=ws)
+        raw_data, _ = resolve_entity(pdir, domain, eid, branch, stage, strict=not standalone, ws=ws)
         if not raw_data:
             continue
         id_keys_raw = _referenced_placeholder_keys(
@@ -521,7 +530,14 @@ def _build_single_project(
 def cmd_build(args: argparse.Namespace) -> int:
     pdir = _resolve_project(args.project)
     out = Path(args.out).resolve() if args.out else None
-    _build_single_project(pdir, args.branch, args.stage, out, parse_set_overrides(args.set))
+    _build_single_project(
+        pdir,
+        args.branch,
+        args.stage,
+        out,
+        parse_set_overrides(args.set),
+        standalone=bool(getattr(args, "standalone", False)),
+    )
     return 0
 
 
@@ -809,7 +825,7 @@ def check_global_schemas() -> list[str]:
     return errors
 
 
-def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root: Path | None = None) -> tuple[list[str], dict[str, int]]:
+def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root: Path | None = None, standalone: bool = False) -> tuple[list[str], dict[str, int]]:
     """Run full StageDog SSOT validation on a single project directory."""
     errors: list[str] = []
     stats = {"entities": 0, "yamls": 0, "branches": 0}
@@ -831,7 +847,7 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
         errors.append(f"[{rel_proj}] Symlinks found: {[str(s.relative_to(pdir)) for s in symlinks[:5]]}")
 
     orig = pdir / "originals"
-    if orig.is_dir():
+    if orig.is_dir() and not standalone:
         writable = [p for p in orig.rglob("*") if p.is_file() and p.name != "README.md" and os.access(p, os.W_OK)]
         if writable:
             errors.append(f"[{rel_proj}] Writable files in originals/: {[str(w.relative_to(pdir)) for w in writable[:5]]}")
@@ -979,15 +995,16 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
             if not isinstance(ext_roots, dict):
                 errors.append(f"[{rel_proj}] {bf.name}: external_roots must be a mapping")
                 continue
-            for prefix, rel in ext_roots.items():
-                ext_dir = (pdir / str(rel)).resolve()
-                if not (ext_dir / "entities").is_dir():
-                    errors.append(
-                        f"[{rel_proj}] {bf.name}: external_roots.{prefix} ('{rel}' -> {ext_dir}) missing entities/ dir"
-                    )
+            if not standalone:
+                for prefix, rel in ext_roots.items():
+                    ext_dir = (pdir / str(rel)).resolve()
+                    if not (ext_dir / "entities").is_dir():
+                        errors.append(
+                            f"[{rel_proj}] {bf.name}: external_roots.{prefix} ('{rel}' -> {ext_dir}) missing entities/ dir"
+                        )
 
             try:
-                stack = resolve_branch_stack(pdir, branch_name, strict=True, ws=ws)
+                stack = resolve_branch_stack(pdir, branch_name, strict=not standalone, ws=ws)
             except SystemExit as exc:
                 errors.append(f"[{rel_proj}] {bf.name}: {exc}")
                 continue
@@ -1002,7 +1019,7 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
             if "nsfw" not in branch_name.lower():
                 roots = list(dict.fromkeys(r for r, _ in stack))
                 for dom, eid in collect_entities(roots):
-                    merged, _ = resolve_entity(pdir, dom, eid, branch_name, ws=ws)
+                    merged, _ = resolve_entity(pdir, dom, eid, branch_name, strict=not standalone, ws=ws)
                     if not merged:
                         continue
                     if _is_isolated_entity(merged, scope_val):
@@ -1047,7 +1064,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     tot_ent = tot_yaml = tot_br = 0
     for t in targets:
-        errs, st = check_single_project(t, ws=ws, ws_root=ws_root)
+        errs, st = check_single_project(t, ws=ws, ws_root=ws_root, standalone=bool(getattr(args, "standalone", False)))
         all_errors.extend(errs)
         tot_ent += st["entities"]
         tot_yaml += st["yamls"]
@@ -1318,6 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--stage", default=None)
     p_build.add_argument("--out", default=None)
     p_build.add_argument("--set", action="append", default=[])
+    p_build.add_argument("--standalone", action="store_true", help="Single-repo standalone CI mode (skip missing sibling external roots)")
     p_build.set_defaults(func=cmd_build)
 
     p_bun = sub.add_parser("bundle", help="Compile StageDog bundle(s) and invoke tavern_sync.mjs bundle")
@@ -1358,6 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--all", action="store_true")
     p_chk.add_argument("--kind", default=None)
     p_chk.add_argument("--rating", default=None)
+    p_chk.add_argument("--standalone", action="store_true", help="Single-repo standalone CI mode (skip missing sibling external roots and checkout originals write bits)")
     p_chk.set_defaults(func=cmd_check)
 
     p_drv = sub.add_parser("drive", help="Manual full-speed Drive whitelist sync (push runs check --all first)")
