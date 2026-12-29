@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,7 @@ class WorkspaceConfig:
     drive_skip_dirs: frozenset[str]
     drive_whitelist_file: Path
     nodes: dict[str, WorkspaceNode]
+    skills_sources: tuple[dict[str, str], ...] = ()
 
     def resolve_target(self, target: str) -> Path:
         if target in self.nodes:
@@ -139,6 +141,15 @@ def load_workspace(explicit_root: Path | None = None) -> WorkspaceConfig | None:
             drive=bool(item.get("drive", True)),
         )
 
+    skills_sources: list[dict[str, str]] = []
+    for item in raw.get("skills_sources") or []:
+        if isinstance(item, dict) and item.get("path"):
+            skills_sources.append({
+                "id": str(item.get("id") or item["path"]),
+                "path": str(item["path"]),
+                "remote": str(item.get("remote") or ""),
+            })
+
     return WorkspaceConfig(
         root=root,
         name=str(raw.get("workspace") or root.name),
@@ -151,6 +162,7 @@ def load_workspace(explicit_root: Path | None = None) -> WorkspaceConfig | None:
         drive_skip_dirs=drive_skip_dirs,
         drive_whitelist_file=drive_whitelist_file,
         nodes=nodes,
+        skills_sources=tuple(skills_sources),
     )
 
 
@@ -221,10 +233,106 @@ def inspect_node_status(ws: WorkspaceConfig, node: WorkspaceNode) -> dict[str, A
     return info
 
 
+def _is_under(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _norm_repo_url(url: str) -> str:
+    s = str(url or "").strip().rstrip("/")
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s.lower()
+
+
+def _load_maintained_repos_registry() -> dict[str, dict[str, str]] | None:
+    """Load optional external [[maintained_repos]] registry (fail-open only when absent; fail-closed if corrupt)."""
+    home = Path.home()
+    host = os.uname().nodename if hasattr(os, "uname") else ""
+    user = os.environ.get("USER") or home.name
+    candidates = [
+        Path(os.environ["AGENT_ACCESS_REGISTRY"]) if os.environ.get("AGENT_ACCESS_REGISTRY") else None,
+        home / "Repo/OPS-repo/cross-ops-repo/hosts" / host / f"{user}.toml" if host else None,
+    ]
+    reg_file = next((c for c in candidates if c is not None and c.is_file()), None)
+    if reg_file is None:
+        return None
+    raw_text = reg_file.read_text(encoding="utf-8").replace("\r", "")
+    repos: dict[str, dict[str, str]] = {}
+    for m in re.finditer(r"\[\[maintained_repos\]\]([\s\S]*?)(?=\n\[|\Z)", raw_text):
+        body = m.group(1)
+        pm = re.search(r'^\s*path\s*=\s*"([^"]+)"', body, re.M)
+        rm = re.search(r'^\s*remote\s*=\s*"([^"]*)"', body, re.M)
+        if pm:
+            p = str(Path(os.path.expanduser(pm.group(1))).resolve())
+            repos[p] = {"remote": rm.group(1) if rm else ""}
+    return repos
+
+
 def run_doctor(ws: WorkspaceConfig) -> list[str]:
     issues: list[str] = validate_graph(ws)
     if not ws.tool_root.is_dir():
         issues.append(f"tool_root missing: {ws.tool_root}")
+    elif _is_under(ws.tool_root, ws.root):
+        issues.append(f"tool_root must reside outside workspace root: {ws.tool_root}")
+
+    registry = _load_maintained_repos_registry()
+    if registry is not None:
+        if not registry:
+            issues.append("maintained_repos registry is empty (fail-closed)")
+        else:
+            tool_resolved = str(ws.tool_root.resolve())
+            if tool_resolved not in registry:
+                issues.append(f"tool_root not registered in [[maintained_repos]]: {tool_resolved}")
+            elif (ws.tool_root / ".git").exists():
+                rm = subprocess.run(["git", "-C", str(ws.tool_root), "remote", "get-url", "origin"], capture_output=True, text=True)
+                actual = rm.stdout.strip() if rm.returncode == 0 else ""
+                expected = registry[tool_resolved]["remote"]
+                if expected and _norm_repo_url(actual) != _norm_repo_url(expected):
+                    issues.append(f"tool_root origin mismatch vs registry: actual={actual!r} expected={expected!r}")
+
+    for src in ws.skills_sources:
+        raw_p = os.path.expandvars(os.path.expanduser(src["path"]))
+        sp = Path(raw_p)
+        sdir = sp.resolve() if sp.is_absolute() else (ws.root / sp).resolve()
+        if not sdir.is_dir():
+            issues.append(f"[skills:{src['id']}] missing source dir: {sdir}")
+        elif _is_under(sdir, ws.root):
+            issues.append(f"[skills:{src['id']}] skills source must reside outside workspace root: {sdir}")
+        elif registry is not None and str(sdir) not in registry:
+            issues.append(f"[skills:{src['id']}] source dir not registered in [[maintained_repos]]: {sdir}")
+
+    # Enforce strict workspace top-level allowlist (blocks stray *-fork, _framework, or rogue clones)
+    allowed_top: set[str] = {
+        *ws.drive_top_files,
+        *ws.drive_extra_dirs,
+        ".agents", ".claude", ".opencode", ".ignore", ".rgignore", ".fdignore", ".gitignore", ".gitattributes",
+    }
+    declared_git_roots: set[Path] = set()
+    for n in ws.nodes.values():
+        rel_parts = Path(n.path).parts
+        if rel_parts:
+            allowed_top.add(rel_parts[0])
+        if n.git:
+            declared_git_roots.add(n.repo_dir(ws.root))
+
+    for entry in sorted(ws.root.iterdir()):
+        if entry.name not in allowed_top:
+            issues.append(f"Unregistered top-level entry in workspace (not in workspace.yaml allowlist): {entry.name}")
+
+    # Scan entire workspace tree for unregistered .git directories (not just inside ws.nodes)
+    skip_scan = {".agents", ".claude", ".opencode", "node_modules", "__pycache__"}
+    for dirpath, dirnames, filenames in os.walk(ws.root):
+        dp = Path(dirpath).resolve()
+        dirnames[:] = [d for d in dirnames if d not in skip_scan]
+        if ".git" in dirnames or ".git" in filenames:
+            if dp not in declared_git_roots:
+                issues.append(f"Unregistered .git repository inside workspace: {dp.relative_to(ws.root)}")
+            if ".git" in dirnames:
+                dirnames.remove(".git")
 
     for n in ws.nodes.values():
         rdir = n.repo_dir(ws.root)
@@ -236,6 +344,8 @@ def run_doctor(ws: WorkspaceConfig) -> list[str]:
             actual = rm.stdout.strip() if rm.returncode == 0 else ""
             if actual != n.remote:
                 issues.append(f"[{n.id}] origin mismatch: actual={actual!r} expected={n.remote!r}")
+        if registry is not None and n.git and str(rdir) not in registry:
+            issues.append(f"[{n.id}] git node not registered in [[maintained_repos]]: {rdir}")
 
         # Verify thin-instance contract: zero nested .git, explicit tool_ref, zero duplicated tool files
         if rdir.is_dir():

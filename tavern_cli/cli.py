@@ -23,7 +23,7 @@ from .merge import (
     merge_values,
     sync_schema_dict,
 )
-from .sync import sync_all, sync_plan, sync_status
+from .sync import inspect_drive_changes, safe_drive_pull, save_sync_state, sync_all, sync_plan, sync_status
 from .workspace import (
     WorkspaceConfig,
     inspect_node_status,
@@ -1168,13 +1168,31 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 print("[BLOCKED] drive-push aborted because `tavern-cli check --all` failed.", file=sys.stderr)
                 return rc
         build_drive_whitelist(wl)
-        return subprocess.run(
+        if ws is not None:
+            diff_info = inspect_drive_changes(ws, wl)
+            if not diff_info["ok"]:
+                print(f"[BLOCKED] Failed to inspect Drive metadata (fail-closed): {diff_info['error']}", file=sys.stderr)
+                return 1
+            if diff_info["drive_modified"] or diff_info["conflicts"]:
+                print(
+                    f"[BLOCKED] Drive-side changes/conflicts detected "
+                    f"(drive_modified={len(diff_info['drive_modified'])}, conflicts={len(diff_info['conflicts'])}). "
+                    f"Run `tavern-cli drive pull` to inspect safely in Derived/ staging.",
+                    file=sys.stderr,
+                )
+                return 1
+        rc = subprocess.run(
             ["rclone", "copy", str(ws_root), drive_remote, "--files-from", str(wl), "--drive-skip-gdocs", "--fast-list", "--transfers", "64", "--checkers", "64", "--drive-chunk-size", "64M", "--drive-upload-cutoff", "64M", "--buffer-size", "64M", "--stats-one-line", "-v"],
         ).returncode
+        if rc == 0 and ws is not None:
+            save_sync_state(ws, wl)
+        return rc
     if args.action == "pull":
-        return subprocess.run(
-            ["rclone", "copy", drive_remote, str(ws_root), "--drive-skip-gdocs", "--fast-list", "--exclude", "Releases/**", "--transfers", "64", "--checkers", "64", "--drive-chunk-size", "64M", "--drive-upload-cutoff", "64M", "--buffer-size", "64M", "--stats-one-line", "-v"],
-        ).returncode
+        if ws is None:
+            print("[BLOCKED] drive pull requires workspace.yaml so edits stage under Derived/ instead of overwriting workspace.", file=sys.stderr)
+            return 1
+        build_drive_whitelist(wl)
+        return safe_drive_pull(ws, wl)
     return 1
 
 

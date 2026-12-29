@@ -9,13 +9,13 @@
 
 ## 2. 唯一底座 + 各项目薄实例（防重复、防打架）
 
-- **唯一工具底座**：全机与全仓群仅维护 **1 份** `StageDog/tavern_helper_template` fork（包含 `tavern_cli/`、`schemas/`、`@types/`、`tavern_sync.mjs`、`node_modules/`、`webpack.config.ts`、`project_templates/`、`.trellis/spec/`）。
+- **唯一工具底座**：全机与全仓群仅维护 **1 份** `StageDog/tavern_helper_template` 的外部 fork 仓（登记于主机仓群白名单 `[[maintained_repos]]`，由 `workspace.yaml` 的 `tool_root` 外指引用，严禁放在作品工作区内部）。包含 `tavern_cli/`、`schemas/`、`@types/`、`tavern_sync.mjs`、`node_modules/`、`webpack.config.ts`、`project_templates/`、`.trellis/spec/`。
 - **项目薄实例**：每个具体项目仓独立平级建仓（严禁嵌套 `.git` / `git submodule` 重复拷贝工具）：
   - 在 `project.yaml` 声明 `tool_ref: <owner>/<repo>@<ref>` 锁定底座版本；
   - 在 `project.yaml` 声明 `isolation:` 与 `export.compact:` 配置（底座零作品硬编码）；
   - 在 `.github/workflows/project_ci.yaml` 调用底座 Reusable Workflow `reusable_project_ci.yaml`；
   - 若项目有 TS/Vue 前端源码，通过 `SD_SRC_DIRS` / `SD_OUT_DIR` / `SD_SKIP_SYNC=true` 复用底座唯一 `node_modules/` 与 `webpack.config.ts`。
-- `tavern-cli workspace doctor` 自动巡检：断链、远端不匹配、嵌套 `.git`、缺失 `tool_ref`、以及项目仓内重复拷贝 `tavern_cli` / `schemas` / `@types` / `node_modules` / `tavern_sync.mjs` / `webpack.config.ts`。
+- `tavern-cli workspace doctor` 自动巡检（fail-closed）：强制 `tool_root` 与 `skills_sources` 位于工作区外部并登记于 `[[maintained_repos]]`；全盘扫描工作区顶层条目与全部 `.git` 阻断未登记野仓；校验断链、远端不匹配、嵌套 `.git`、缺失 `tool_ref` 及重复工具副本。
 
 ## 3. 坐标与依赖图
 

@@ -108,6 +108,9 @@ def _build_dsh_bundle(repo_dir: Path, target_dir: Path) -> int:
     if not builder.is_file():
         print(f"[FAIL] Missing builder script: {builder}", file=sys.stderr)
         return 1
+    if not os.access(repo_dir, os.W_OK):
+        print(f"[FAIL] Source repo is read-only ({repo_dir}); cannot run in-place build-dsh-plugin.mjs. Stage a writable build copy under Derived/.", file=sys.stderr)
+        return 1
     target_dir.mkdir(parents=True, exist_ok=True)
     rc = subprocess.run(["node", str(builder)], cwd=str(repo_dir)).returncode
     if rc != 0:
@@ -141,7 +144,8 @@ def run_skills_command(action: str, ws_root: Path, derived_root: Path) -> int:
     overall_rc = 0
     for src in sources:
         sid = str(src.get("id") or src["path"])
-        repo_dir = (ws_root / str(src["path"])).resolve()
+        raw_src = Path(os.path.expandvars(os.path.expanduser(str(src["path"]))))
+        repo_dir = raw_src.resolve() if raw_src.is_absolute() else (ws_root / raw_src).resolve()
         if not repo_dir.is_dir():
             print(f"[FAIL] [{sid}] source dir missing: {repo_dir}", file=sys.stderr)
             overall_rc = 1

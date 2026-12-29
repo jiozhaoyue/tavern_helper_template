@@ -10,8 +10,8 @@
 
 ## 安全同步原则
 
-1. **推送前强制过门禁**：`tavern-cli drive push` 先执行 `check --all`，任一门禁失败直接中止。
+1. **推送前强制过门禁 + 远端基线冲突拦截**：`tavern-cli drive push` 与 `sync all` 先执行 `check --all`，随后以单次 `rclone lsjson --recursive --fast-list --hash` 抓取 Drive 端 MD5/size，并与 `Derived/_workspace/sync_state.json`（含 `file_meta`）做三方比对；存在远端改写、双方冲突或远端枚举失败时 fail-closed 中止推送。
 2. **基于共同祖先比对**：通过三端基线快照区分“仅本地改 / 仅 GitHub 改 / 仅 Drive 改 / 冲突”。
-3. **Drive 改动绝不直接覆盖 `main`**：移动端在 Drive 修改的文件拉回独立临时分支 `drive-YYYYMMDD`，经 `check` 与人工 diff 后再合入 `main` 并推 GitHub。
+3. **Drive 拉回强制隔离（绝不直接覆盖工作区或 `main`）**：`tavern-cli drive pull` 只将远端拉入 `Derived/_workspace/drive_pull_YYYY-MM-DD/` 并生成 `_pull_report.json`；人工审过 diff 后再合入独立临时分支 `drive-YYYYMMDD`，过 `check` 后并入 `main` 推 GitHub。
 4. **零误删**：删除操作统一移入云端回收目录 `_trash/YYYY-MM-DD/`，禁止无确认 `rclone sync --delete`。
 5. **成品归档隔离**：打包发布产物只增不改放入 `Releases/<tag>/`（含 `SHA256SUMS`）。

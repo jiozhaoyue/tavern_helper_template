@@ -13,9 +13,9 @@
 | `tavern-cli docs-gen <project> [--out FILE] [--check]` | 由 YAML 真源自动生成 `docs/entities_and_branches.md`（`--check` 防漂移） |
 | `tavern-cli init-project <dir> [--name N] [--universe U] [--shared-root P] [--rating sfw\|nsfw] [--tool-ref REF] [--with-ci]` | 从 `project_templates/` 生成薄实例骨架（零工具重复拷贝） |
 | `tavern-cli sync-blueprint [<project> \| --all] [--check]` | 按共享 `blueprint.yaml` 非破坏同步/校验项目群的槽位、阶段、分支与字段空壳 |
-| `tavern-cli workspace {list,status,graph,doctor}` | 管理 `workspace.yaml` 节点、依赖图与零重复薄实例巡检 |
-| `tavern-cli drive {whitelist,diff,push,pull}` | 白名单全速同步 Google Drive（`push` 前强制过 `check --all`） |
-| `tavern-cli sync {status,plan,all [--prune-stale]}` | 本地 ⇄ GitHub ⇄ Google Drive 三端确定性同步协调器 |
+| `tavern-cli workspace {list,status,graph,doctor}` | 管理 `workspace.yaml` 节点、依赖图与全白名单巡检（强制外部 `tool_root`/`skills_sources`、阻断未登记 `.git` 与顶层条目、核对 `[[maintained_repos]]`） |
+| `tavern-cli drive {whitelist,diff,push,pull}` | 白名单全速同步 Google Drive（`push` 前强制 `check --all` + MD5 基线防覆盖；`pull` 仅拉入 `Derived/_workspace/drive_pull_YYYY-MM-DD/` 隔离区） |
+| `tavern-cli sync {status,plan,all [--prune-stale]}` | 本地 ⇄ GitHub ⇄ Google Drive 三端确定性同步协调器（推送前强制 MD5/size 三方冲突阻断） |
 
 ## 机械门禁清单
 

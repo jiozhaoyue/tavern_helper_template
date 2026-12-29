@@ -12,12 +12,20 @@ from typing import Any
 from .workspace import WorkspaceConfig
 
 
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
+def _hash_file(path: Path) -> dict[str, Any]:
+    h256 = hashlib.sha256()
+    hmd5 = hashlib.md5()
+    size = 0
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+            h256.update(chunk)
+            hmd5.update(chunk)
+            size += len(chunk)
+    return {"sha256": h256.hexdigest(), "md5": hmd5.hexdigest(), "size": size}
+
+
+def _sha256(path: Path) -> str:
+    return _hash_file(path)["sha256"]
 
 
 def _state_file(ws: WorkspaceConfig) -> Path:
@@ -28,7 +36,7 @@ def _load_state(ws: WorkspaceConfig) -> dict[str, Any]:
     sf = _state_file(ws)
     if sf.is_file():
         return json.loads(sf.read_text(encoding="utf-8"))
-    return {"synced_at": None, "git_heads": {}, "file_hashes": {}}
+    return {"synced_at": None, "git_heads": {}, "file_hashes": {}, "file_meta": {}}
 
 
 def _save_state(ws: WorkspaceConfig, whitelist_file: Path) -> Path:
@@ -40,24 +48,191 @@ def _save_state(ws: WorkspaceConfig, whitelist_file: Path) -> Path:
             if res.returncode == 0:
                 git_heads[n.id] = res.stdout.strip()
     file_hashes: dict[str, str] = {}
+    file_meta: dict[str, dict[str, Any]] = {}
     for line in whitelist_file.read_text(encoding="utf-8").splitlines():
         rel = line.strip()
         if not rel:
             continue
         fp = ws.root / rel
         if fp.is_file():
-            file_hashes[rel] = _sha256(fp)
+            meta = _hash_file(fp)
+            file_hashes[rel] = meta["sha256"]
+            file_meta[rel] = meta
     state = {
         "synced_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "workspace": ws.name,
         "git_heads": git_heads,
         "file_count": len(file_hashes),
         "file_hashes": file_hashes,
+        "file_meta": file_meta,
     }
     sf = _state_file(ws)
     sf.parent.mkdir(parents=True, exist_ok=True)
     sf.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return sf
+
+
+def save_sync_state(ws: WorkspaceConfig, whitelist_file: Path) -> Path:
+    return _save_state(ws, whitelist_file)
+
+
+def _list_drive_remote_meta(ws: WorkspaceConfig) -> tuple[bool, dict[str, dict[str, Any]], str]:
+    """Fetch remote MD5+size manifest in a single fast-list API call (fail-closed on error)."""
+    res = subprocess.run(
+        [
+            "rclone", "lsjson", "--files-only", "--recursive", "--fast-list", "--hash",
+            "--drive-skip-gdocs",
+            "--exclude", "_trash/**", "--exclude", "Releases/**",
+            ws.drive_remote,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return False, {}, (res.stderr or res.stdout).strip()
+    try:
+        items = json.loads(res.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        return False, {}, f"Invalid rclone lsjson output: {exc}"
+    out: dict[str, dict[str, Any]] = {}
+    for it in items:
+        rel = str(it.get("Path") or "").replace("\\", "/").strip("/")
+        if not rel:
+            continue
+        hashes = it.get("Hashes") or {}
+        md5 = str(hashes.get("md5") or hashes.get("MD5") or "").lower()
+        out[rel] = {"md5": md5, "size": int(it.get("Size", -1))}
+    return True, out, ""
+
+
+def inspect_drive_changes(ws: WorkspaceConfig, whitelist_file: Path) -> dict[str, Any]:
+    """3-way compare Local <-> Baseline (sync_state.json) <-> Drive using MD5+size."""
+    ok, remote_meta, err = _list_drive_remote_meta(ws)
+    if not ok:
+        return {"ok": False, "error": err}
+
+    prev = _load_state(ws)
+    base_meta: dict[str, dict[str, Any]] = prev.get("file_meta") or {}
+    wl = [ln.strip() for ln in whitelist_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    wl_set = set(wl)
+
+    local_meta: dict[str, dict[str, Any]] = {}
+    for rel in wl:
+        fp = ws.root / rel
+        if fp.is_file():
+            local_meta[rel] = _hash_file(fp)
+
+    drive_only_new: list[str] = []
+    drive_modified: list[str] = []
+    local_modified: list[str] = []
+    conflicts: list[str] = []
+
+    all_keys = sorted(wl_set | set(remote_meta.keys()))
+    for rel in all_keys:
+        loc = local_meta.get(rel)
+        rem = remote_meta.get(rel)
+        bas = base_meta.get(rel)
+
+        if rem is not None and loc is None:
+            if bas is None and rel not in wl_set:
+                drive_only_new.append(rel)
+            continue
+        if rem is None and loc is not None:
+            local_modified.append(rel)
+            continue
+        if rem is None or loc is None:
+            continue
+
+        loc_eq_rem = (rem["md5"] and loc["md5"] == rem["md5"]) or (not rem["md5"] and loc["size"] == rem["size"])
+        if loc_eq_rem:
+            continue
+
+        if bas and bas.get("md5"):
+            loc_changed = loc["md5"] != bas["md5"]
+            rem_changed = (rem["md5"] != bas["md5"]) if rem["md5"] else (rem["size"] != bas.get("size"))
+            if loc_changed and rem_changed:
+                conflicts.append(rel)
+            elif rem_changed:
+                drive_modified.append(rel)
+            elif loc_changed:
+                local_modified.append(rel)
+            else:
+                conflicts.append(rel)
+        else:
+            # No common-ancestor MD5 baseline: treat divergence conservatively as conflict (never overwrite blindly)
+            conflicts.append(rel)
+
+    return {
+        "ok": True,
+        "has_baseline": bool(base_meta),
+        "drive_only_new": drive_only_new,
+        "drive_modified": drive_modified,
+        "local_modified": local_modified,
+        "conflicts": conflicts,
+    }
+
+
+def safe_drive_pull(ws: WorkspaceConfig, whitelist_file: Path) -> int:
+    """Pull Drive mirror into isolated staging dir under Derived/ and report 3-way diff (never overwrites workspace)."""
+    if not ws.drive_remote:
+        print("[FAIL] drive.remote missing in workspace.yaml", file=sys.stderr)
+        return 1
+    day = dt.datetime.now().strftime("%Y-%m-%d")
+    stage_dir = ws.derived_root / "_workspace" / f"drive_pull_{day}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    rc = subprocess.run([
+        "rclone", "copy", ws.drive_remote, str(stage_dir),
+        "--drive-skip-gdocs", "--fast-list",
+        "--exclude", "Releases/**", "--exclude", "_trash/**",
+        "--transfers", "64", "--checkers", "64",
+        "--drive-chunk-size", "64M", "--drive-upload-cutoff", "64M", "--buffer-size", "64M",
+        "--stats-one-line", "-v",
+    ]).returncode
+    if rc != 0:
+        return rc
+
+    prev = _load_state(ws)
+    base_hashes: dict[str, str] = prev.get("file_hashes") or {}
+    report: dict[str, list[str]] = {"drive_new": [], "drive_modified": [], "local_modified": [], "conflicts": []}
+
+    for sf in sorted(stage_dir.rglob("*")):
+        if not sf.is_file():
+            continue
+        rel = sf.relative_to(stage_dir).as_posix()
+        lf = ws.root / rel
+        sh = _sha256(sf)
+        if not lf.is_file():
+            report["drive_new"].append(rel)
+            continue
+        lh = _sha256(lf)
+        if sh == lh:
+            continue
+        bh = base_hashes.get(rel)
+        if bh:
+            loc_chg = lh != bh
+            drv_chg = sh != bh
+            if loc_chg and drv_chg:
+                report["conflicts"].append(rel)
+            elif drv_chg:
+                report["drive_modified"].append(rel)
+            else:
+                report["local_modified"].append(rel)
+        else:
+            report["conflicts"].append(rel)
+
+    report_file = stage_dir / "_pull_report.json"
+    report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    print(f"[SAFE PULL STAGED] {stage_dir} (workspace untouched)")
+    for k, vals in report.items():
+        print(f"  {k}: {len(vals)}")
+        for v in vals[:15]:
+            print(f"    - {v}")
+        if len(vals) > 15:
+            print(f"    ... ({len(vals) - 15} more)")
+    print(f"Full report: {report_file}")
+    print("Apply Drive edits onto a review branch (drive-YYYYMMDD) after manual diff; never overwrite main directly.")
+    return 1 if report["conflicts"] else 0
 
 
 def _git_divergence(rdir: Path, *, do_fetch: bool = False) -> dict[str, Any]:
@@ -208,7 +383,24 @@ def sync_all(
         else:
             print(f"[GIT OK] {n.id} ({st['branch']} @ {st['head']})")
 
-    # 2. Full-speed Local -> Drive whitelist copy (preserves native Google Docs, zero --tpslimit)
+    # 2. Pre-flight 3-way Drive baseline guard (blocks silent overwrite of Drive-side edits)
+    diff_info = inspect_drive_changes(ws, whitelist_file)
+    if not diff_info["ok"]:
+        print(f"[BLOCKED] Failed to inspect Drive mirror metadata (fail-closed): {diff_info['error']}", file=sys.stderr)
+        return 1
+    if diff_info["drive_modified"] or diff_info["conflicts"]:
+        print(
+            f"[BLOCKED] Drive-side changes/conflicts detected against baseline "
+            f"(drive_modified={len(diff_info['drive_modified'])}, conflicts={len(diff_info['conflicts'])}). "
+            f"Run `tavern-cli drive pull` to inspect in Derived/ staging before pushing.",
+            file=sys.stderr,
+        )
+        for grp in ("conflicts", "drive_modified"):
+            for item in diff_info[grp][:20]:
+                print(f"  [{grp.upper()}] {item}", file=sys.stderr)
+        return 1
+
+    # 3. Full-speed Local -> Drive whitelist copy (preserves native Google Docs, zero --tpslimit)
     rc_copy = subprocess.run([
         "rclone", "copy", str(ws.root), ws.drive_remote,
         "--files-from", str(whitelist_file),

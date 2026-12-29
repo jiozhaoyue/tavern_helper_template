@@ -13,6 +13,6 @@
 - 严禁使用 `rclone bisync` 自动双向写入工作区。
 - 严禁使用 `rclone mount` 直接写入工作区。
 - 严禁在 `rclone` 同步命令中加入 `--tpslimit` 人为限速。
-- `tavern-cli drive push` 必须先执行 `tavern-cli check --all`，任一报错直接中止推送。
-- 移动端在 Drive 修改的文件拉回本地临时分支，过 `check` 并确认 diff 后才允许合入 `main`。
+- `tavern-cli drive push` 与 `sync all` 必须先执行 `tavern-cli check --all`，并通过单次 `rclone lsjson --fast-list --hash` 抓取远端 MD5/size 与 `Derived/_workspace/sync_state.json` 基线哈希比对；检测到远端新增/修改、冲突或元数据拉取失败即 fail-closed 中止推送。
+- `tavern-cli drive pull` 严禁直接覆盖工作区，必须拉入隔离目录 `Derived/_workspace/drive_pull_YYYY-MM-DD/` 并生成 `_pull_report.json` 分类报告；经人工 diff 与临时分支 `drive-YYYYMMDD` 过 `check` 后再合入 `main`。
 - 禁止无确认 `rclone sync --delete`；淘汰文件统一移入云端回收目录。
