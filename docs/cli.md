@@ -26,11 +26,13 @@
 5. 全局与本地 Schema 禁复合连词键（`与`/`和`/`及`/`或`）；
 6. `base.yaml` 与 Schema 严格同构（禁缺失键 + 禁多余旧键）；
 7. `naming_style: strict_underscore` 下强制词组 `_`、子父 `-`；
-8. 禁 `project.yaml` `forbidden_names` 声明的硬编码主角名（键值双扫）；
+8. 禁 `project.yaml` `forbidden_names` 声明的硬编码主角名（覆盖 `entities/**/*.yaml` 含 `nsfw` 文件、未挂载 `@oc_` 的 `branches/*.yaml` 及镜像 `Characters/`、`Regex/`、`Scripts/`，键值双扫）；
+8b. 禁 `project.yaml` `forbidden_terms` 声明的全局违禁词与正则（全量覆盖 `entities/**/*.yaml` 含 `nsfw` 文件、`branches/*.yaml`，以及 `src/`、`Characters/`、`Regex/`、`Scripts/` 下的 `.json`/`.yaml` 含 `replaceString`、豁免 `findRegex`/`scriptName`；畸形配置 fail-closed）；
 9. 禁重复宏（如 `{{user}}{{user}}`）、未闭合宏、未声明宏；
 10. 禁列表缩进串行拼接与 SillyTavern 运行时参数混入 SSOT；
-11. `external_roots` 路径与 `stack` 每一层必命中 ≥1 个真实 YAML；
-12. SFW 分支与导出正文零 `isolation.scope_value` 实体与零 `isolation.nsfw_keys` / `isolation.leak_keywords` 渗漏（全部由 `project.yaml` 配置驱动，底座零作品词硬编码）。
+11. 支持 `entities/<domain>/.../<entity_id>/` 任意层级嵌套实体（`build` 输出嵌套 `index.yaml` 文件夹名）；`external_roots` 路径与 `stack` 每一层必命中 ≥1 个真实 YAML；
+12. SFW 分支与导出正文零 `isolation.scope_value` 实体与零 `isolation.nsfw_keys` / `isolation.leak_keywords` 渗漏（全部由 `project.yaml` 配置驱动，底座零作品词硬编码）；
+13. 动态依赖图隔离校验：无 `depends_on` 的独立节点禁在 `branches/` 引用 `@node:`、`shared:` 或 `external_roots:`，且自动由 `workspace.yaml` 其余节点动态读取 `project.yaml` 的 `name` 与 `slot_labels` 校验零跨节点泄漏（无需手写兄弟仓名黑名单）。
 
 ### Standalone Single-Repo CI (`--standalone`)
 

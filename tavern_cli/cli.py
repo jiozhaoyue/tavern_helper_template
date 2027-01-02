@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -138,13 +139,26 @@ def load_placeholders(
     declared = cfg.get("placeholders") or {}
     values: dict[str, str] = {}
     aliases: dict[str, list[str]] = {}
+    explicit_keys: set[str] = set()
+    fallbacks: dict[str, str] = {}
+    alias_targets: dict[str, str] = {}
     if isinstance(declared, dict):
         for key, spec in declared.items():
             ks = str(key)
             if isinstance(spec, dict):
                 default_val = str(spec.get("default", "")).strip()
                 explicit_val = str(spec.get("value", "")).strip() if spec.get("value") is not None else ""
-                values[ks] = explicit_val or default_val
+                if explicit_val:
+                    values[ks] = explicit_val
+                    explicit_keys.add(ks)
+                else:
+                    values[ks] = default_val
+                fb = str(spec.get("fallback", "")).strip()
+                if fb:
+                    fallbacks[ks] = fb
+                ai = str(spec.get("alias_into", "")).strip()
+                if ai:
+                    alias_targets[ks] = ai
                 als = [str(a).strip() for a in (spec.get("aliases") or []) if str(a).strip()]
                 if default_val and default_val not in als:
                     als.append(default_val)
@@ -156,11 +170,32 @@ def load_placeholders(
     if branch_cfg and isinstance(branch_cfg.get("placeholders"), dict):
         for k, v in branch_cfg["placeholders"].items():
             if v is not None and str(v).strip():
-                values[str(k)] = str(v).strip()
+                ks = str(k)
+                values[ks] = str(v).strip()
+                explicit_keys.add(ks)
 
     for k, v in (cli_overrides or {}).items():
         if v:
             values[k] = v
+            explicit_keys.add(k)
+
+    for ks, fb in fallbacks.items():
+        if ks not in explicit_keys and not values.get(ks):
+            values[ks] = values.get(fb, fb)
+
+    grouped_explicit: dict[str, list[str]] = {}
+    for ks, target in alias_targets.items():
+        if ks in explicit_keys and values.get(ks):
+            tlist = aliases.setdefault(target, [])
+            if values[ks] not in tlist:
+                tlist.append(values[ks])
+            grouped_explicit.setdefault(target, []).append(values[ks])
+    for target, parts in grouped_explicit.items():
+        if len(parts) >= 2:
+            joined = "".join(parts)
+            tlist = aliases.setdefault(target, [])
+            if joined not in tlist:
+                tlist.append(joined)
 
     return values, aliases
 
@@ -266,6 +301,38 @@ def resolve_branch_stack(
     return resolved
 
 
+_ENTITY_SUBDIRS = ("layers", "stages", "branches")
+
+
+def _is_entity_dir(path: Path) -> bool:
+    if (path / "base.yaml").is_file() or (path / "nsfw.yaml").is_file():
+        return True
+    return any((path / sub).is_dir() for sub in _ENTITY_SUBDIRS)
+
+
+def _iter_entity_dirs(dom_dir: Path) -> list[tuple[str, Path]]:
+    """Recursively discover entity leaf directories under entities/<domain>/."""
+    found: list[tuple[str, Path]] = []
+
+    def _walk(cur: Path) -> None:
+        for child in sorted(cur.iterdir()):
+            if not child.is_dir() or child.name in _ENTITY_SUBDIRS:
+                continue
+            if _is_entity_dir(child):
+                found.append((child.relative_to(dom_dir).as_posix(), child))
+                continue
+            sub_dirs = [c for c in child.iterdir() if c.is_dir()]
+            sub_yamls = [c for c in child.iterdir() if c.is_file() and c.suffix == ".yaml"]
+            if sub_yamls or not sub_dirs:
+                found.append((child.relative_to(dom_dir).as_posix(), child))
+            else:
+                _walk(child)
+
+    if dom_dir.is_dir():
+        _walk(dom_dir)
+    return sorted(found, key=lambda x: x[0])
+
+
 def collect_entities(roots: list[Path]) -> list[tuple[str, str]]:
     found: set[tuple[str, str]] = set()
     for root in roots:
@@ -275,9 +342,8 @@ def collect_entities(roots: list[Path]) -> list[tuple[str, str]]:
         for dom_dir in sorted(ent_root.iterdir()):
             if not dom_dir.is_dir():
                 continue
-            for eid_dir in sorted(dom_dir.iterdir()):
-                if eid_dir.is_dir():
-                    found.add((dom_dir.name, eid_dir.name))
+            for eid, _ in _iter_entity_dirs(dom_dir):
+                found.add((dom_dir.name, eid))
     return sorted(found)
 
 
@@ -297,7 +363,7 @@ def resolve_entity(
     prov: dict[str, str] = {}
     acc: Any = None
     for root_dir, layer_key in stack:
-        ent_dir = root_dir / "entities" / domain / entity_id
+        ent_dir = root_dir / "entities" / domain / Path(entity_id)
         cand = ent_dir / f"{layer_key}.yaml"
         if not cand.is_file():
             continue
@@ -370,9 +436,7 @@ def cmd_sync_schema(args: argparse.Namespace) -> int:
         dom_dir = ent_root / dom
         if not dom_dir.is_dir():
             continue
-        for eid_dir in sorted(dom_dir.iterdir()):
-            if not eid_dir.is_dir():
-                continue
+        for _, eid_dir in _iter_entity_dirs(dom_dir):
             base_file = eid_dir / "base.yaml"
             if not base_file.is_file():
                 continue
@@ -384,6 +448,124 @@ def cmd_sync_schema(args: argparse.Namespace) -> int:
                 if not args.dry_run:
                     base_file.write_text(dump_yaml(merged), encoding="utf-8", newline="\n")
     print(f"sync-schema complete: {changed_files} base.yaml updated (dry_run={args.dry_run})")
+    return 0
+
+
+
+def _discover_entity_dirs(dom_dir: Path) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    if not dom_dir.is_dir():
+        return found
+    for base_f in sorted(dom_dir.rglob("base.yaml")):
+        edir = base_f.parent
+        eid = str(edir.relative_to(dom_dir)).replace("\\", "/")
+        found.append((eid, edir))
+    return found
+
+
+def cmd_map(args: argparse.Namespace) -> int:
+    """Dynamically print a compact full-stack overview of a project (zero dead files)."""
+    pdir = _resolve_project(args.project)
+    cfg = load_yaml(pdir / "project.yaml") or {}
+    proj_name = cfg.get("name") or pdir.name
+    print(f"# MAP: {proj_name} ({pdir})")
+    if cfg.get("universe"):
+        print(f"- universe: {cfg.get("universe")} | shared_root: {cfg.get("shared_root", "-")}")
+    branches_dir = pdir / "branches"
+    if branches_dir.is_dir():
+        b_items = []
+        for bf in sorted(branches_dir.glob("*.yaml")):
+            bd = load_yaml(bf) or {}
+            stk = bd.get("stack") or []
+            b_items.append(f"{bf.stem}({" -> ".join(str(x) for x in stk)})")
+        if b_items:
+            print("- branches: " + "; ".join(b_items))
+    ent_root = pdir / "entities"
+    domains = cfg.get("domains") or ["characters", "locations", "events", "relations", "mechanics"]
+    print("## Entities & Overlays")
+    for dom in domains:
+        pairs = _discover_entity_dirs(ent_root / dom)
+        if not pairs:
+            continue
+        print(f"### {dom} ({len(pairs)})")
+        for eid, edir in pairs:
+            overlays = []
+            for sub in ("layers", "stages", "branches"):
+                sdir = edir / sub
+                if sdir.is_dir():
+                    stems = [p.stem for p in sorted(sdir.glob("*.yaml"))]
+                    if stems:
+                        overlays.append(f"{sub}=[{",".join(stems)}]")
+            if (edir / "nsfw.yaml").exists():
+                overlays.append("nsfw.yaml")
+            ov_str = (" | " + " ".join(overlays)) if overlays else ""
+            print(f"- {dom}/{eid}{ov_str}")
+    ws_root = pdir
+    for anc in pdir.parents:
+        if (anc / "workspace.yaml").exists():
+            ws_root = anc
+            break
+    rel_lb = None
+    try:
+        rel_lb = pdir.relative_to(ws_root / "Lorebooks")
+    except ValueError:
+        rel_lb = None
+    if rel_lb is not None:
+        print("## Linked Asset Workspaces")
+        for atype in ("Characters", "Regex", "Scripts"):
+            adir = ws_root / atype / rel_lb
+            if adir.is_dir():
+                afiles = [str(p.relative_to(ws_root)) for p in sorted(adir.rglob("*")) if p.is_file()]
+                print(f"- {atype}: {len(afiles)} file(s) ({adir})")
+    corpus_dir = Path("/mnt/S770M/Assets/sfw/corpus") / proj_name
+    if corpus_dir.is_dir():
+        cdirs = sorted(str(p.relative_to(corpus_dir)) for p in corpus_dir.rglob("*") if p.is_dir())
+        print(f"## Linked Corpus ({corpus_dir})")
+        for cd in cdirs[:20]:
+            cnt = sum(1 for x in (corpus_dir / cd).iterdir() if x.is_file())
+            if cnt:
+                print(f"- {cd}/ ({cnt} files)")
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """Dynamically inspect all layers (base/layers/stages/branches/nsfw) of matching entity."""
+    pdir = _resolve_project(args.project)
+    ent_root = pdir / "entities"
+    query = args.entity.strip().lower()
+    matches: list[tuple[str, str, Path]] = []
+    for dom_dir in sorted(ent_root.iterdir()) if ent_root.is_dir() else []:
+        if not dom_dir.is_dir():
+            continue
+        for eid, edir in _discover_entity_dirs(dom_dir):
+            full = f"{dom_dir.name}/{eid}".lower()
+            if query == full or query == eid.lower() or query in full:
+                matches.append((dom_dir.name, eid, edir))
+    if not matches:
+        print(f"No entity matching {args.entity!r} in {pdir}", file=sys.stderr)
+        return 1
+    if len(matches) > 1:
+        exact = [m for m in matches if m[1].lower() == query or f"{m[0]}/{m[1]}".lower() == query]
+        if len(exact) == 1:
+            matches = exact
+        else:
+            print(f"Multiple entities match {args.entity!r}: " + ", ".join(f"{d}/{e}" for d, e, _ in matches), file=sys.stderr)
+            return 1
+    dom, eid, edir = matches[0]
+    print(f"# INSPECT: {dom}/{eid} ({edir})")
+    files_to_show = [edir / "base.yaml"]
+    for sub in ("layers", "stages", "branches"):
+        sdir = edir / sub
+        if sdir.is_dir():
+            files_to_show.extend(sorted(sdir.glob("*.yaml")))
+    if (edir / "nsfw.yaml").exists():
+        files_to_show.append(edir / "nsfw.yaml")
+    for f in files_to_show:
+        if not f.exists():
+            continue
+        rel = f.relative_to(edir)
+        print(f"\n--- {rel} ---")
+        print(f.read_text(encoding="utf-8").rstrip())
     return 0
 
 
@@ -494,7 +676,8 @@ def _build_single_project(
             extra_kw.extend(ph_aliases.get(pk, []))
         disp_name, keys, is_const = extract_keywords(domain, eid, data, extra_keys=extra_kw)
         strategy: dict[str, Any] = {"类型": "蓝灯"} if is_const else {"类型": "绿灯", "关键字": keys, "扫描深度": 2}
-        grouped.setdefault(domain, []).append({
+        folder_key = f"{domain}/{Path(eid).parent.as_posix()}" if "/" in eid else domain
+        grouped.setdefault(folder_key, []).append({
             "名称": disp_name,
             "启用": True,
             "激活策略": strategy,
@@ -712,12 +895,12 @@ def render_entities_and_branches_doc(pdir: Path) -> str:
     lines.extend(["## 实体矩阵清单", "", "| 域 | 实体 ID | `base.yaml` | `layers/` | `stages/` | `branches/` |", "| :--- | :--- | :---: | :--- | :--- | :--- |"])
     if ent_root.is_dir():
         for dom_dir in sorted(d for d in ent_root.iterdir() if d.is_dir()):
-            for eid_dir in sorted(e for e in dom_dir.iterdir() if e.is_dir()):
+            for eid, eid_dir in _iter_entity_dirs(dom_dir):
                 has_base = "有" if (eid_dir / "base.yaml").is_file() else "无"
                 layers = ", ".join(sorted(p.stem for p in (eid_dir / "layers").glob("*.yaml"))) if (eid_dir / "layers").is_dir() else "-"
                 stages = ", ".join(sorted(p.stem for p in (eid_dir / "stages").glob("*.yaml"))) if (eid_dir / "stages").is_dir() else "-"
                 branches = ", ".join(sorted(p.stem for p in (eid_dir / "branches").glob("*.yaml"))) if (eid_dir / "branches").is_dir() else "-"
-                lines.append(f"| `{dom_dir.name}` | `{eid_dir.name}` | {has_base} | {layers or '-'} | {stages or '-'} | {branches or '-'} |")
+                lines.append(f"| `{dom_dir.name}` | `{eid}` | {has_base} | {layers or '-'} | {stages or '-'} | {branches or '-'} |")
     lines.append("")
 
     bdir = pdir / "branches"
@@ -804,6 +987,119 @@ def _scan_macros_and_hygiene(
     return hits
 
 
+def _compile_forbidden_terms(cfg: dict[str, Any], rel_proj: str) -> tuple[list[tuple[str, re.Pattern[str] | None, str]], list[str]]:
+    """Compile declarative forbidden_terms rules from project.yaml (fail-closed)."""
+    errors: list[str] = []
+    rules: list[tuple[str, re.Pattern[str] | None, str]] = []
+    raw = cfg.get("forbidden_terms")
+    if raw is None:
+        return rules, errors
+    if not isinstance(raw, list):
+        return rules, [f"[{rel_proj}] project.yaml forbidden_terms must be a list"]
+    for idx, entry in enumerate(raw):
+        if isinstance(entry, str):
+            tok = entry.strip()
+            if tok:
+                rules.append((tok, None, ""))
+        elif isinstance(entry, dict):
+            reason = str(entry.get("reason") or "")
+            if "regex" in entry and entry["regex"]:
+                pat_str = str(entry["regex"])
+                try:
+                    rules.append((pat_str, re.compile(pat_str), reason))
+                except re.error as exc:
+                    errors.append(f"[{rel_proj}] Invalid forbidden_terms[{idx}].regex '{pat_str}': {exc}")
+            elif "pattern" in entry and str(entry["pattern"]).strip():
+                rules.append((str(entry["pattern"]).strip(), None, reason))
+            else:
+                errors.append(f"[{rel_proj}] forbidden_terms[{idx}] must define non-empty 'pattern' or 'regex'")
+        else:
+            errors.append(f"[{rel_proj}] forbidden_terms[{idx}] must be a string or mapping")
+    return rules, errors
+
+
+def _scan_forbidden_terms(
+    obj: Any,
+    rules: list[tuple[str, re.Pattern[str] | None, str]],
+    *,
+    skip_keys: frozenset[str] = frozenset(),
+    path_prefix: str = "",
+) -> list[str]:
+    if not rules:
+        return []
+    hits: list[str] = []
+
+    def _check_text(text: str, loc: str) -> None:
+        for label, rx, reason in rules:
+            matched = rx.search(text) if rx is not None else (label in text)
+            if matched:
+                suffix = f" ({reason})" if reason else ""
+                hits.append(f"forbidden term '{label}' at {loc}{suffix}")
+
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k)
+            full = f"{path_prefix}.{ks}" if path_prefix else ks
+            if ks in skip_keys:
+                continue
+            _check_text(ks, f"key:{full}")
+            hits.extend(_scan_forbidden_terms(v, rules, skip_keys=skip_keys, path_prefix=full))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_scan_forbidden_terms(item, rules, skip_keys=skip_keys, path_prefix=f"{path_prefix}[{idx}]"))
+    elif isinstance(obj, str):
+        _check_text(obj, path_prefix or "<root>")
+    return hits
+
+
+def _collect_undeclared_peer_tokens(ws: WorkspaceConfig, cur_node: Any) -> list[tuple[str, str]]:
+    """Dynamically derive sibling node names and work slot_labels without hardcoded blacklists."""
+    tokens: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    allowed_ids = {cur_node.id, *cur_node.depends_on}
+    for other_id, other in ws.nodes.items():
+        if other_id in allowed_ids:
+            continue
+        other_dir = other.project_dir(ws.root)
+        other_cfg = load_project_config(other_dir) if (other_dir / "project.yaml").is_file() else {}
+        other_name = str(other_cfg.get("name") or "").strip()
+        if len(other_name) >= 3 and other_name not in seen:
+            seen.add(other_name)
+            tokens.append((other_name, f"node:{other_id}:name"))
+        if other.kind == "work":
+            labels = other_cfg.get("slot_labels") or {}
+            if isinstance(labels, dict):
+                for lbl in labels.values():
+                    s = str(lbl).strip()
+                    if not s or "{{" in s or len(s) < 2 or s in seen:
+                        continue
+                    seen.add(s)
+                    tokens.append((s, f"node:{other_id}:slot_label"))
+    return tokens
+
+
+def _scan_peer_tokens(obj: Any, tokens: list[tuple[str, str]], path_prefix: str = "") -> list[str]:
+    if not tokens:
+        return []
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k)
+            full = f"{path_prefix}.{ks}" if path_prefix else ks
+            for tok, src in tokens:
+                if tok in ks:
+                    hits.append(f"undeclared peer reference '{tok}' ({src}) at key:{full}")
+            hits.extend(_scan_peer_tokens(v, tokens, full))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_scan_peer_tokens(item, tokens, f"{path_prefix}[{idx}]"))
+    elif isinstance(obj, str):
+        for tok, src in tokens:
+            if tok in obj:
+                hits.append(f"undeclared peer reference '{tok}' ({src}) at {path_prefix or '<root>'}")
+    return hits
+
+
 def _is_isolated_entity(data: dict[str, Any], scope_value: str = DEFAULT_ISOLATED_SCOPE) -> bool:
     for id_key in ("机制标识", "角色标识", "事件标识", "关系标识", "地点标识"):
         blk = data.get(id_key)
@@ -838,6 +1134,18 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
     declared_placeholders = cfg.get("placeholders") or {}
     allowed_macros = set(BUILTIN_RUNTIME_MACROS) | (set(declared_placeholders.keys()) if isinstance(declared_placeholders, dict) else set())
     forbidden_names = [str(x) for x in (cfg.get("forbidden_names") or []) if str(x).strip()]
+    forbidden_term_rules, ft_errors = _compile_forbidden_terms(cfg, rel_proj)
+    errors.extend(ft_errors)
+    ws_node = None
+    peer_tokens: list[tuple[str, str]] = []
+    if ws is not None and not standalone:
+        resolved_pdir = pdir.resolve()
+        for cand_node in ws.nodes.values():
+            if cand_node.project_dir(ws.root).resolve() == resolved_pdir:
+                ws_node = cand_node
+                break
+        if ws_node is not None and not ws_node.depends_on and ws_node.kind in ("module", "shared") and ws_node.id != "gbu_shared":
+            peer_tokens = _collect_undeclared_peer_tokens(ws, ws_node)
     strict_naming = cfg.get("naming_style") == "strict_underscore"
     parent_prefixes = {str(x) for x in (cfg.get("layer_parent_prefixes") or ["nsfw", "sfw", "au"])}
     stage_parent_re = re.compile(r"^(?:y[1-9]\d*|s[1-9]\d*|uni|ep\d+)-[a-z0-9_]+$")
@@ -888,16 +1196,17 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                 errors.append(f"[{rel_proj}] Unknown entity domain '{dom}' (no schema found)")
                 continue
 
-            for eid_dir in sorted(dom_dir.iterdir()):
-                if not eid_dir.is_dir():
-                    continue
-                if strict_naming and "-" in eid_dir.name:
-                    parent = eid_dir.name.rsplit("-", 1)[0]
-                    if not (dom_dir / parent).is_dir():
-                        errors.append(
-                            f"[{rel_proj}] Naming violation in entities/{dom}/{eid_dir.name}: "
-                            f"'-' is reserved for parent-child (parent '{parent}' not found); use '_' for compound names"
-                        )
+            for eid, eid_dir in _iter_entity_dirs(dom_dir):
+                if strict_naming:
+                    for seg in eid.split("/"):
+                        if "-" in seg:
+                            parent = seg.rsplit("-", 1)[0]
+                            if not (eid_dir.parent / parent).is_dir():
+                                errors.append(
+                                    f"[{rel_proj}] Naming violation in entities/{dom}/{eid}: "
+                                    f"'-' is reserved for parent-child (parent '{parent}' not found); use '_' for compound names"
+                                )
+                                break
                 yaml_files = sorted(eid_dir.rglob("*.yaml"))
                 if not yaml_files:
                     errors.append(f"[{rel_proj}] Empty entity directory (no .yaml): {eid_dir.relative_to(pdir)}")
@@ -942,10 +1251,18 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                     if ck:
                         errors.append(f"[{rel_proj}] {rel_y}: compound keys with 与/和/及/或 forbidden: {ck[:6]}")
 
-                    if not is_nsfw_file:
-                        hyg = _scan_macros_and_hygiene(ydata, allowed_macros, forbidden_names)
-                        if hyg:
-                            errors.append(f"[{rel_proj}] {rel_y}: {hyg[:4]}")
+                    hyg = _scan_macros_and_hygiene(ydata, allowed_macros, forbidden_names)
+                    if hyg:
+                        errors.append(f"[{rel_proj}] {rel_y}: {hyg[:4]}")
+
+                    ft_hits = _scan_forbidden_terms(ydata, forbidden_term_rules)
+                    if ft_hits:
+                        errors.append(f"[{rel_proj}] {rel_y}: {ft_hits[:6]}")
+
+                    if peer_tokens:
+                        pt_hits = _scan_peer_tokens(ydata, peer_tokens)
+                        if pt_hits:
+                            errors.append(f"[{rel_proj}] {rel_y}: {pt_hits[:6]}")
 
                     is_nsfw_layer = is_nsfw_file or _is_isolated_entity(ydata, scope_val)
                     if is_base:
@@ -991,6 +1308,26 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                 errors.append(f"[{rel_proj}] Invalid branch manifest (missing stack): {bf.name}")
                 continue
 
+            br_ft_hits = _scan_forbidden_terms(bdata, forbidden_term_rules)
+            if br_ft_hits:
+                errors.append(f"[{rel_proj}] branches/{bf.name}: {br_ft_hits[:6]}")
+            stack_refs = [str(s) for s in (bdata.get("stack") or [])]
+            has_oc_ref = any("@oc_" in s for s in stack_refs)
+            if ws_node is not None and not ws_node.depends_on and ws_node.kind in ("module", "shared", "oc"):
+                ext_refs = [s for s in stack_refs if (s.startswith("@") and ":" in s) or s.startswith("shared:")]
+                if ext_refs or (bdata.get("external_roots") or {}):
+                    errors.append(
+                        f"[{rel_proj}] branches/{bf.name}: zero-dependency node must not declare cross-node refs ({ext_refs or list((bdata.get('external_roots') or {}).keys())})"
+                    )
+            if peer_tokens:
+                br_pt_hits = _scan_peer_tokens(bdata, peer_tokens)
+                if br_pt_hits:
+                    errors.append(f"[{rel_proj}] branches/{bf.name}: {br_pt_hits[:6]}")
+            if forbidden_names and not has_oc_ref:
+                br_hyg = _scan_macros_and_hygiene(bdata, allowed_macros, forbidden_names)
+                if br_hyg:
+                    errors.append(f"[{rel_proj}] branches/{bf.name}: {br_hyg[:4]}")
+
             ext_roots = bdata.get("external_roots") or {}
             if not isinstance(ext_roots, dict):
                 errors.append(f"[{rel_proj}] {bf.name}: external_roots must be a mapping")
@@ -1010,7 +1347,16 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                 continue
 
             for root_dir, layer_key in stack:
-                matches = list((root_dir / "entities").glob(f"*/*/{layer_key}.yaml")) if (root_dir / "entities").is_dir() else []
+                matches: list[Path] = []
+                er = root_dir / "entities"
+                if er.is_dir():
+                    for dom_d in sorted(er.iterdir()):
+                        if not dom_d.is_dir():
+                            continue
+                        for _, ed in _iter_entity_dirs(dom_d):
+                            cand = ed / f"{layer_key}.yaml"
+                            if cand.is_file():
+                                matches.append(cand)
                 if not matches:
                     errors.append(
                         f"[{rel_proj}] {bf.name}: stack layer '{layer_key}' under {root_dir} matched 0 YAML files"
@@ -1027,6 +1373,58 @@ def check_single_project(pdir: Path, ws: WorkspaceConfig | None = None, ws_root:
                     leaked = sorted(set(merged.keys()) & nsfw_keys)
                     if leaked:
                         errors.append(f"[{rel_proj}] SFW branch '{branch_name}' leaked isolated keys {leaked} in {dom}/{eid}")
+
+    # Pure-LB Gate: projects inside Lorebooks/ must not contain non-LB src/regex or src/script
+    if "Lorebooks" in pdir.parts:
+        for bad_sub in ("src/regex", "src/script", "src/ui"):
+            if (pdir / bad_sub).exists():
+                errors.append(f"[{rel_proj}] Pure-LB violation: non-LB directory {bad_sub} must live in top-level Regex/Scripts/Characters mirror")
+
+    # Collect runtime asset dirs (local src/ for legacy or mirrored Regex/Scripts/Characters for stereo layout)
+    scan_dirs: list[Path] = []
+    if (pdir / "src").is_dir():
+        scan_dirs.append(pdir / "src")
+    ws_root_chk = None
+    for anc in pdir.parents:
+        if (anc / "workspace.yaml").exists():
+            ws_root_chk = anc
+            break
+    if ws_root_chk is not None and (ws_root_chk / "Lorebooks").is_dir():
+        try:
+            rel_mirror = pdir.relative_to(ws_root_chk / "Lorebooks")
+            for atype in ("Characters", "Regex", "Scripts"):
+                mdir = ws_root_chk / atype / rel_mirror
+                if mdir.is_dir():
+                    scan_dirs.append(mdir)
+        except ValueError:
+            pass
+
+    if scan_dirs and (forbidden_term_rules or forbidden_names or peer_tokens):
+        regex_skip_keys = frozenset({"findRegex", "scriptName"})
+        for sroot in scan_dirs:
+            for sf in sorted(sroot.rglob("*")):
+                if not sf.is_file() or sf.suffix not in (".json", ".yaml", ".js", ".ts") or sf.name == "link.yaml":
+                    continue
+                rel_s = str(sf.relative_to(ws_root_chk)) if ws_root_chk else str(sf)
+                raw_text = sf.read_text(encoding="utf-8")
+                if forbidden_names:
+                    low_text = raw_text.lower()
+                    name_hits = [fn for fn in forbidden_names if fn.lower() in low_text]
+                    if name_hits:
+                        errors.append(f"[{rel_proj}] {rel_s}: forbidden_names hit {name_hits[:6]}")
+                if peer_tokens:
+                    pt_raw = [f"{tok} ({src})" for tok, src in peer_tokens if tok in raw_text]
+                    if pt_raw:
+                        errors.append(f"[{rel_proj}] {rel_s}: undeclared peer reference {pt_raw[:6]}")
+                if sf.suffix in (".json", ".yaml") and forbidden_term_rules:
+                    try:
+                        sdata = json.loads(raw_text) if sf.suffix == ".json" else load_yaml(sf)
+                    except Exception as exc:
+                        errors.append(f"[{rel_proj}] Invalid data syntax in {rel_s}: {exc}")
+                        continue
+                    ft_hits = _scan_forbidden_terms(sdata, forbidden_term_rules, skip_keys=regex_skip_keys)
+                    if ft_hits:
+                        errors.append(f"[{rel_proj}] {rel_s}: {ft_hits[:6]}")
 
     return errors, stats
 
@@ -1080,7 +1478,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(
         f"[PASS] check ({len(targets)} project(s): {names}): "
         f"{tot_ent} entities, {tot_yaml} YAMLs, {tot_br} branches valid; "
-        f"0 compound keys, 0 extra base keys, 0 forbidden names, 0 macro errors, "
+        f"0 compound keys, 0 extra base keys, 0 forbidden names, 0 forbidden terms, 0 macro errors, "
         f"0 stray md/non-yaml, 0 ST runtime params, 0 SFW/NSFW leaks, 0 symlinks"
     )
     return 0
@@ -1321,6 +1719,8 @@ def cmd_skills(args: argparse.Namespace) -> int:
     return run_skills_command(args.action, ws_root, derived_root)
 
 
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="tavern-cli", description="Dual-mode StageDog-overlay CLI (single-card & multi-project workspace)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1428,6 +1828,15 @@ def main(argv: list[str] | None = None) -> int:
     p_bp.add_argument("--rating", default=None)
     p_bp.add_argument("--check", action="store_true")
     p_bp.set_defaults(func=cmd_sync_blueprint)
+
+    p_map = sub.add_parser("map", help="Dynamically print a compact full-stack overview of a project (zero dead files)")
+    p_map.add_argument("project", nargs="?", default=None, help="Project alias or path")
+    p_map.set_defaults(func=cmd_map)
+
+    p_ins = sub.add_parser("inspect", help="Dynamically inspect all layers of a matching entity across base/layers/stages/branches")
+    p_ins.add_argument("project", help="Project alias or path")
+    p_ins.add_argument("entity", help="Entity ID or domain/entity_id (e.g. e08 or events/canon/tv/s1/e08)")
+    p_ins.set_defaults(func=cmd_inspect)
 
     p_sk = sub.add_parser("skills", help="Pull, distribute, and verify external skill sources across harnesses from workspace.yaml")
     p_sk.add_argument("action", choices=["update", "sync", "verify"])
